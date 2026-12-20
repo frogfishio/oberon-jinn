@@ -1,0 +1,9 @@
+[package]
+name = "jinn-test-client"
+version = "0.1.0"
+dialect = "oberon/07z"
+encoding = "source/utf8"
+files = ["src/**"]
+
+[dependencies]
+"@oberon/jinn" = "=0.1.0"

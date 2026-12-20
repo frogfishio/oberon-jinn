@@ -1,0 +1,18 @@
+MODULE Main;
+IMPORT Rt := Jinn.Rt;
+PROCEDURE main(): INTEGER;
+VAR list: Rt.List; item, out: Rt.Item; i: INTEGER;
+BEGIN
+  Rt.ListInit(list); ASSERT(Rt.ListLen(list) = 0);
+  FOR i := 0 TO 64 DO
+    NEW(item); ASSERT(item # NIL); ASSERT(Rt.ListInsert(list, i, item))
+  END;
+  ASSERT(Rt.ListLen(list) = 65); ASSERT(Rt.ListAt(list, 64) # NIL);
+  ASSERT(Rt.ListMark(list, 64) = Rt.AllFields);
+  Rt.ListClean(list); ASSERT(Rt.ListMark(list, 64) = {});
+  item := Rt.ListTouch(list, 64, {0, 63}); ASSERT(item # NIL);
+  ASSERT(Rt.ListMark(list, 64) = {0, 63});
+  FOR i := 64 TO 0 BY -1 DO ASSERT(Rt.ListRemove(list, i, out)); FREE(out) END;
+  ASSERT(Rt.ListLen(list) = 0); Rt.ListFree(list)
+RETURN 0 END main;
+END Main.

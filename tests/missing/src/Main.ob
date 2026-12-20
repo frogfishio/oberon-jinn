@@ -1,0 +1,6 @@
+MODULE Main;
+IMPORT Rt := Jinn.Rt;
+CONST interface = Rt.Interface2;
+PROCEDURE main(): INTEGER;
+BEGIN ASSERT(interface) RETURN 0 END main;
+END Main.

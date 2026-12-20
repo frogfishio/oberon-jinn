@@ -1,0 +1,1290 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+
+(* Jinn.Rt: the Oberon face of the jinn_rt C runtime (jinn_rt.h, runtime
+   ABI 3), for code that `jinnc build --target oberon` generates.
+
+   Every procedure below that does runtime work calls libjinn through the
+   EXTERN "C" declarations at the top (DEFINITION.md §9): the keyed-row diff,
+   op building, patch collection and application, expression formatting and
+   event parsing all run in C. C never calls back into Oberon.
+
+   What lives here in Oberon is data, not logic:
+   - Vec, the storage of list items and rendered rows. C cannot hold Oberon
+     records (§9: no Oberon pointers cross), so the items of a `list of T`
+     and the rows of a keyed @for are kept here, indexed by position. A list
+     item's changed-field mask (a SET per item) is kept beside it.
+   - The walk of a reconcile: C decides every removal, slot, move and order
+     (jinn_rows_reconcile_keys, then jinn_rows_pop_removed_index and
+     jinn_rows_take_index give OLD POSITIONS), and RowsTake/RowsPut only move
+     the Oberon row at that position into the new order.
+   - Copying C text into STRING (jinn_rt_text: §9 copies only pointer and
+     length pairs, so a zero-terminated `const char *` result is declared as
+     a C.Pointer and copied through it).
+
+   Representation:
+   - Node ids, revisions, sizes and other uint64_t / size_t values are
+     INTEGER (the same 64 bits; never used in arithmetic here).
+   - Changed-field masks are SET; they cross to C as INTEGER (ORD / BITS).
+   - Handles to C objects (jinn_ids, jinn_scratch, jinn_flush, jinn_cx,
+     jinn_rows, jinn_key_feed, jinn_event, JinnDocument) are C.Pointer
+     values in private fields.
+   - Text arguments are CSTRING parameters: a STRING converts at the call
+     and traps if it holds 0X (C text cannot hold it either). C functions
+     that may return one of their text arguments (jinn_plural,
+     jinn_or_default, jinn_class_push / _toggle on allocation failure) are
+     given scratch copies (jinn_s_dup) so the result outlives the call.
+   - The application's `void *user` stays on the Oberon side (Cx.user); C
+     gets NIL. *)
+MODULE Jinn.Rt;
+
+IMPORT C;
+
+CONST
+  (* The generated-code interface version this module implements,
+     independent of the native ABIs: every module jinnc generates declares
+     CONST rtInterface = Rt.Interface1. A version this module does not
+     export fails generated code at compile time. *)
+  Interface1* = TRUE;
+  (* JinnStatus (jinn.h) and the runtime's own statuses (jinn_rt.h). *)
+  StatusOk* = 0;
+  StatusInvalidArgument* = 1;
+  DuplicateKey* = 100;
+  OutOfMemory* = 101;
+  IdsExhausted* = 102;
+  (* jinn_rows_reconcile_keys and jinn_key_feed_push_* results. *)
+  RowsOk* = 0;
+  RowsDuplicate* = 1;
+  RowsOom* = 2;
+  RowsInvalid* = 3;
+  (* jinn_slot. *)
+  SlotNew* = 0;
+  SlotKept* = 1;
+  SlotMoved* = 2;
+  (* JINN_KEY_PHASE_*, JINN_POINTER_PHASE_*. *)
+  KeyPhaseDown* = 0;
+  KeyPhaseUp* = 1;
+  PointerPhaseDown* = 0;
+  PointerPhaseMove* = 1;
+  PointerPhaseUp* = 2;
+  PointerPhaseCancel* = 3;
+  (* JINN_ALL_FIELDS: every field of an item. *)
+  AllFields* = {0 .. 63};
+  (* Vec: positions per block, and blocks (so at most 262144 positions). *)
+  Chunk = 64;
+  MaxBlocks = 4096;
+
+TYPE
+  (* JinnDocument *: created and freed by the application's bindings. *)
+  Document* = C.Pointer;
+
+  (* jinn_ids: one per document, shared by every instance patching it. *)
+  Ids* = POINTER TO IdsDesc;
+  IdsDesc* = RECORD h: C.Pointer END;
+
+  (* The application's `void *user`: extend UserDesc. *)
+  User* = POINTER TO UserDesc;
+  UserDesc* = RECORD END;
+
+  (* jinn_scratch and jinn_mark (two size_t, passed by address). *)
+  Scratch* = POINTER TO ScratchDesc;
+  ScratchDesc* = RECORD h: C.Pointer END;
+  Mark* = RECORD cur, used: INTEGER END;
+
+  (* jinn_flush, with the jinn_cx every Cx of this flush reuses. *)
+  Flush* = POINTER TO FlushDesc;
+  FlushDesc* = RECORD h, cx: C.Pointer END;
+
+  (* jinn_adoptions (C layout). The arrays stay empty: building C arrays of
+     text values needs a builder that does not exist yet. *)
+  Adoptions* = RECORD
+    textAcks: C.Pointer; nTextAcks: INTEGER;
+    textRepls: C.Pointer; nTextRepls: INTEGER;
+    choiceAcks: C.Pointer; nChoiceAcks: INTEGER;
+    choiceRepls: C.Pointer; nChoiceRepls: INTEGER;
+    forceRevision*: BOOLEAN
+  END;
+
+  (* The op builder of one flush: the flush's jinn_cx plus what Oberon keeps. *)
+  Cx* = RECORD
+    h: C.Pointer;
+    ids: Ids;
+    flush: Flush;
+    scratch: Scratch;
+    user: User
+  END;
+
+  (* An item of a list: generated record types extend ItemDesc. *)
+  Item* = POINTER TO ItemDesc;
+  ItemDesc* = RECORD END;
+
+  (* A row of a keyed @for: generated row types extend RowDesc. *)
+  Row* = POINTER TO RowDesc;
+  RowDesc* = RECORD (ItemDesc) END;
+
+  (* Positional storage: blocks of Chunk items and their masks. *)
+  Block = POINTER TO BlockDesc;
+  BlockDesc = RECORD items: ARRAY Chunk OF Item; marks: ARRAY Chunk OF SET END;
+  Blocks = POINTER TO BlocksDesc;
+  BlocksDesc = RECORD b: ARRAY MaxBlocks OF Block END;
+  Vec = POINTER TO VecDesc;
+  VecDesc = RECORD len: INTEGER; small: Block; dir: Blocks END;
+
+  (* A `list of T` (its items are owned by the list). *)
+  List* = RECORD v: Vec END;
+
+  (* A key computed by generated code (text or int). *)
+  RowKey* = RECORD s*: STRING; i*: INTEGER END;
+
+  (* jinn_rows and its key feed, with the Oberon rows in rendered order
+     (cur) and in the order being built (next). *)
+  Rows* = RECORD h, feed: C.Pointer; cur, next: Vec END;
+
+  (* jinn_event. *)
+  Event* = RECORD h: C.Pointer; kind: INTEGER; target*, revision*: INTEGER END;
+
+  (* JinnModifiers (C layout). *)
+  Modifiers* = RECORD shift*, ctrl*, alt*, meta*: BOOLEAN END;
+
+  (* The C typed views (C layout). *)
+  CBase = RECORD target, revision: INTEGER END;
+  CText1 = RECORD target, revision: INTEGER; s: C.Pointer END;
+  CSubmit = RECORD target, revision: INTEGER; values: C.Pointer; n: INTEGER END;
+  CKey = RECORD
+    target, revision: INTEGER;
+    key: C.Pointer;
+    phase: UINT32;
+    modifiers: Modifiers;
+    repeat, composing, hasTime: BOOLEAN;
+    timeMs: REAL
+  END;
+  CPointer = RECORD
+    hasGeometrySerial: BOOLEAN;
+    geometrySerial, target, revision: INTEGER;
+    x, y: C.Float;
+    button: INT32;
+    phase: UINT32;
+    modifiers: Modifiers;
+    hasTime: BOOLEAN;
+    timeMs: REAL
+  END;
+  CToggle = RECORD target, revision: INTEGER; open: BOOLEAN END;
+  CScroll = RECORD target, revision: INTEGER; x, y: C.Float END;
+  CText2 = RECORD target, revision: INTEGER; text, source: C.Pointer END;
+
+  (* The typed views generated code reads (jinn_<type>_of). *)
+  Activate* = RECORD target*, revision*: INTEGER END;
+  Focus* = RECORD target*, revision*: INTEGER END;
+  Blur* = RECORD target*, revision*: INTEGER END;
+  Close* = RECORD target*, revision*: INTEGER END;
+  Input* = RECORD target*, revision*: INTEGER; value*: STRING; c: CText1 END;
+  Submit* = RECORD target*, revision*, count*: INTEGER; c: CSubmit END;
+  Key* = RECORD
+    target*, revision*: INTEGER;
+    key*: STRING;
+    phase*: INTEGER;
+    modifiers*: Modifiers;
+    repeat*, composing*, hasTime*: BOOLEAN;
+    timeMs*: REAL
+  END;
+  Pointer* = RECORD
+    hasGeometrySerial*: BOOLEAN;
+    geometrySerial*: INTEGER;
+    target*, revision*: INTEGER;
+    x*, y*: REAL;
+    button*, phase*: INTEGER;
+    modifiers*: Modifiers;
+    hasTime*: BOOLEAN;
+    timeMs*: REAL
+  END;
+  Toggle* = RECORD target*, revision*: INTEGER; open*: BOOLEAN END;
+  Scroll* = RECORD target*, revision*: INTEGER; x*, y*: REAL END;
+  RangeAction* = RECORD target*, revision*: INTEGER; action*: STRING END;
+  Text* = RECORD target*, revision*: INTEGER; text*, source*: STRING END;
+
+(* ---- libjinn (jinn_rt.h, jinn.h) ---- *)
+
+EXTERN "C" PROCEDURE cText(s: C.Pointer; VAR out: STRING) ["jinn_rt_text"];
+EXTERN "C" PROCEDURE cBytes(p: C.Pointer; n: INTEGER; VAR out: BYTES) ["jinn_rt_bytes"];
+EXTERN "C" PROCEDURE cInvalidArgument(message: CSTRING): UINT32 ["jinn_rt_invalid_argument"];
+
+EXTERN "C" PROCEDURE cIdsNew(first: INTEGER): C.Pointer ["jinn_ids_new"];
+EXTERN "C" PROCEDURE cIdsDelete(ids: C.Pointer) ["jinn_ids_delete"];
+EXTERN "C" PROCEDURE cIdsAfter(ids, doc: C.Pointer): UINT32 ["jinn_ids_after"];
+EXTERN "C" PROCEDURE cIdsNext(ids: C.Pointer): INTEGER ["jinn_ids_next"];
+
+EXTERN "C" PROCEDURE cScratchNew(): C.Pointer ["jinn_scratch_new"];
+EXTERN "C" PROCEDURE cScratchDelete(sc: C.Pointer) ["jinn_scratch_delete"];
+EXTERN "C" PROCEDURE cScratchSave(sc: C.Pointer; VAR m: Mark) ["jinn_scratch_save"];
+EXTERN "C" PROCEDURE cScratchRestore(sc: C.Pointer; VAR m: Mark) ["jinn_scratch_restore"];
+
+EXTERN "C" PROCEDURE cSDup(sc: C.Pointer; s: CSTRING): C.Pointer ["jinn_s_dup"];
+EXTERN "C" PROCEDURE cSInt(sc: C.Pointer; v: INTEGER): C.Pointer ["jinn_s_int"];
+EXTERN "C" PROCEDURE cSUint(sc: C.Pointer; v: INTEGER): C.Pointer ["jinn_s_uint"];
+EXTERN "C" PROCEDURE cSFloat(sc: C.Pointer; v: REAL): C.Pointer ["jinn_s_float"];
+EXTERN "C" PROCEDURE cSBool(v: BOOLEAN): C.Pointer ["jinn_s_bool"];
+EXTERN "C" PROCEDURE cSFixed(sc: C.Pointer; v: REAL; digits: UINT32): C.Pointer ["jinn_s_fixed"];
+EXTERN "C" PROCEDURE cSUpper(sc: C.Pointer; s: CSTRING): C.Pointer ["jinn_s_upper"];
+EXTERN "C" PROCEDURE cSLower(sc: C.Pointer; s: CSTRING): C.Pointer ["jinn_s_lower"];
+EXTERN "C" PROCEDURE cPlural(n: INTEGER; one, many: C.Pointer): C.Pointer ["jinn_plural"];
+EXTERN "C" PROCEDURE cOrDefault(s, fallback: C.Pointer): C.Pointer ["jinn_or_default"];
+EXTERN "C" PROCEDURE cClassPush(sc, classList, more: C.Pointer): C.Pointer ["jinn_class_push"];
+EXTERN "C" PROCEDURE cClassToggle(sc, classList, name: C.Pointer; on: BOOLEAN): C.Pointer ["jinn_class_toggle"];
+EXTERN "C" PROCEDURE cAdd(a, b: INTEGER): INTEGER ["jinn_add"];
+EXTERN "C" PROCEDURE cSub(a, b: INTEGER): INTEGER ["jinn_sub"];
+EXTERN "C" PROCEDURE cMul(a, b: INTEGER): INTEGER ["jinn_mul"];
+EXTERN "C" PROCEDURE cDiv(a, b: INTEGER): INTEGER ["jinn_div"];
+EXTERN "C" PROCEDURE cRem(a, b: INTEGER): INTEGER ["jinn_rem"];
+EXTERN "C" PROCEDURE cNeg(a: INTEGER): INTEGER ["jinn_neg"];
+EXTERN "C" PROCEDURE cFMod(a, b: REAL): REAL ["fmod"];
+
+EXTERN "C" PROCEDURE cFlushNew(): C.Pointer ["jinn_flush_new"];
+EXTERN "C" PROCEDURE cFlushDelete(f: C.Pointer) ["jinn_flush_delete"];
+EXTERN "C" PROCEDURE cFlushBegin(f: C.Pointer) ["jinn_flush_begin"];
+EXTERN "C" PROCEDURE cFlushCommitWithBarrier(f, doc: C.Pointer; VAR revision: INTEGER;
+                                             force: BOOLEAN): UINT32 ["jinn_flush_commit_with_barrier"];
+EXTERN "C" PROCEDURE cFlushLastPatch(f: C.Pointer; VAR len: INTEGER): C.Pointer ["jinn_flush_last_patch"];
+EXTERN "C" PROCEDURE cAdoptionsValid(VAR a: Adoptions): BOOLEAN ["jinn_adoptions_valid"];
+
+EXTERN "C" PROCEDURE cCxNew(): C.Pointer ["jinn_cx_new"];
+EXTERN "C" PROCEDURE cCxDelete(cx: C.Pointer) ["jinn_cx_delete"];
+EXTERN "C" PROCEDURE cCxInit(cx, ids, f, sc, user: C.Pointer) ["jinn_cx_init"];
+EXTERN "C" PROCEDURE cCxElement(cx: C.Pointer; tag: CSTRING): INTEGER ["jinn_cx_element"];
+EXTERN "C" PROCEDURE cCxElementNs(cx: C.Pointer; tag, ns: CSTRING): INTEGER ["jinn_cx_element_ns"];
+EXTERN "C" PROCEDURE cCxText(cx: C.Pointer; text: CSTRING): INTEGER ["jinn_cx_text"];
+EXTERN "C" PROCEDURE cCxAttr(cx: C.Pointer; id: INTEGER; name, value: CSTRING) ["jinn_cx_attr"];
+EXTERN "C" PROCEDURE cCxRemoveAttr(cx: C.Pointer; id: INTEGER; name: CSTRING) ["jinn_cx_remove_attr"];
+EXTERN "C" PROCEDURE cCxFlag(cx: C.Pointer; id: INTEGER; name: CSTRING; on, was: BOOLEAN) ["jinn_cx_flag"];
+EXTERN "C" PROCEDURE cCxFlagWrite(cx: C.Pointer; id: INTEGER; name: CSTRING; on, was: BOOLEAN) ["jinn_cx_flag_write"];
+EXTERN "C" PROCEDURE cCxSetText(cx: C.Pointer; id: INTEGER; text: CSTRING) ["jinn_cx_set_text"];
+EXTERN "C" PROCEDURE cCxWriteTextReplacements(cx: C.Pointer) ["jinn_cx_write_text_replacements"];
+EXTERN "C" PROCEDURE cCxAdopt(cx: C.Pointer; VAR a: Adoptions) ["jinn_cx_adopt"];
+EXTERN "C" PROCEDURE cCxChoiceTracking(cx: C.Pointer): BOOLEAN ["jinn_cx_choice_tracking"];
+EXTERN "C" PROCEDURE cCxAdoptionTracking(cx: C.Pointer): BOOLEAN ["jinn_cx_adoption_tracking"];
+EXTERN "C" PROCEDURE cCxChoiceAcknowledged(cx: C.Pointer; id: INTEGER; name: CSTRING): BOOLEAN ["jinn_cx_choice_acknowledged"];
+EXTERN "C" PROCEDURE cCxChoiceChecked(cx: C.Pointer; id: INTEGER; checked: BOOLEAN): BOOLEAN ["jinn_cx_choice_checked"];
+EXTERN "C" PROCEDURE cCxInsert(cx: C.Pointer; parent, id, before: INTEGER) ["jinn_cx_insert"];
+EXTERN "C" PROCEDURE cCxAppend(cx: C.Pointer; parent, id: INTEGER) ["jinn_cx_append"];
+EXTERN "C" PROCEDURE cCxRemove(cx: C.Pointer; id: INTEGER) ["jinn_cx_remove"];
+EXTERN "C" PROCEDURE cCxFailDuplicate(cx: C.Pointer; list, key: CSTRING) ["jinn_cx_fail_duplicate"];
+EXTERN "C" PROCEDURE cCxFailDuplicateInt(cx: C.Pointer; list: CSTRING; key: INTEGER) ["jinn_cx_fail_duplicate_int"];
+EXTERN "C" PROCEDURE cCxOom(cx: C.Pointer) ["jinn_cx_oom"];
+EXTERN "C" PROCEDURE cCxFailed(cx: C.Pointer): BOOLEAN ["jinn_cx_failed"];
+EXTERN "C" PROCEDURE cCxStatus(cx: C.Pointer): UINT32 ["jinn_cx_status"];
+EXTERN "C" PROCEDURE cCxErrorMessage(cx: C.Pointer): C.Pointer ["jinn_cx_error_message"];
+
+EXTERN "C" PROCEDURE cRowsNew(textKeys: BOOLEAN): C.Pointer ["jinn_rows_new"];
+EXTERN "C" PROCEDURE cRowsDelete(r: C.Pointer) ["jinn_rows_delete"];
+EXTERN "C" PROCEDURE cRowsLen(r: C.Pointer): INTEGER ["jinn_rows_len"];
+EXTERN "C" PROCEDURE cRowsKeyText(r: C.Pointer; i: INTEGER; VAR s: STRING): BOOLEAN ["jinn_rows_key_text"];
+EXTERN "C" PROCEDURE cRowsKeyInt(r: C.Pointer; i: INTEGER): INTEGER ["jinn_rows_key_int"];
+EXTERN "C" PROCEDURE cRowsIndexText(r: C.Pointer; s: STRING; VAR at: INTEGER): BOOLEAN ["jinn_rows_index_text"];
+EXTERN "C" PROCEDURE cRowsIndexInt(r: C.Pointer; key: INTEGER; VAR at: INTEGER): BOOLEAN ["jinn_rows_index_int"];
+EXTERN "C" PROCEDURE cFeedNew(): C.Pointer ["jinn_key_feed_new"];
+EXTERN "C" PROCEDURE cFeedDelete(f: C.Pointer) ["jinn_key_feed_delete"];
+EXTERN "C" PROCEDURE cFeedBegin(f: C.Pointer) ["jinn_key_feed_begin"];
+EXTERN "C" PROCEDURE cFeedPushText(f: C.Pointer; s: STRING): INT32 ["jinn_key_feed_push_text"];
+EXTERN "C" PROCEDURE cFeedPushInt(f: C.Pointer; i: INTEGER): INT32 ["jinn_key_feed_push_int"];
+EXTERN "C" PROCEDURE cFeedLen(f: C.Pointer): INTEGER ["jinn_key_feed_len"];
+EXTERN "C" PROCEDURE cRowsReconcileKeys(r, keys: C.Pointer; VAR dup: INTEGER): INT32 ["jinn_rows_reconcile_keys"];
+EXTERN "C" PROCEDURE cRowsPopRemovedIndex(r: C.Pointer; VAR old: INTEGER): BOOLEAN ["jinn_rows_pop_removed_index"];
+EXTERN "C" PROCEDURE cRowsTakeIndex(r: C.Pointer; j: INTEGER; VAR old: INTEGER): INT32 ["jinn_rows_take_index"];
+EXTERN "C" PROCEDURE cRowsItemMask(r: C.Pointer; j, mask: INTEGER): INTEGER ["jinn_rows_item_mask"];
+EXTERN "C" PROCEDURE cRowsFinish(r: C.Pointer) ["jinn_rows_finish"];
+
+EXTERN "C" PROCEDURE cEventNew(): C.Pointer ["jinn_event_new"];
+EXTERN "C" PROCEDURE cEventDelete(ev: C.Pointer) ["jinn_event_delete"];
+EXTERN "C" PROCEDURE cEventParse(ev: C.Pointer; json: BYTES): UINT32 ["jinn_event_parse"];
+EXTERN "C" PROCEDURE cEventHead(ev: C.Pointer; VAR target, revision: INTEGER): UINT32 ["jinn_event_head"];
+EXTERN "C" PROCEDURE cActivateOf(ev: C.Pointer; VAR out: CBase): BOOLEAN ["jinn_activate_of"];
+EXTERN "C" PROCEDURE cFocusOf(ev: C.Pointer; VAR out: CBase): BOOLEAN ["jinn_focus_of"];
+EXTERN "C" PROCEDURE cBlurOf(ev: C.Pointer; VAR out: CBase): BOOLEAN ["jinn_blur_of"];
+EXTERN "C" PROCEDURE cCloseOf(ev: C.Pointer; VAR out: CBase): BOOLEAN ["jinn_close_of"];
+EXTERN "C" PROCEDURE cInputOf(ev: C.Pointer; VAR out: CText1): BOOLEAN ["jinn_input_of"];
+EXTERN "C" PROCEDURE cSubmitOf(ev: C.Pointer; VAR out: CSubmit): BOOLEAN ["jinn_submit_of"];
+EXTERN "C" PROCEDURE cKeyOf(ev: C.Pointer; VAR out: CKey): BOOLEAN ["jinn_key_of"];
+EXTERN "C" PROCEDURE cPointerOf(ev: C.Pointer; VAR out: CPointer): BOOLEAN ["jinn_pointer_of"];
+EXTERN "C" PROCEDURE cToggleOf(ev: C.Pointer; VAR out: CToggle): BOOLEAN ["jinn_toggle_of"];
+EXTERN "C" PROCEDURE cScrollOf(ev: C.Pointer; VAR out: CScroll): BOOLEAN ["jinn_scroll_of"];
+EXTERN "C" PROCEDURE cRangeActionOf(ev: C.Pointer; VAR out: CText1): BOOLEAN ["jinn_range_action_of"];
+EXTERN "C" PROCEDURE cTextOf(ev: C.Pointer; VAR out: CText2): BOOLEAN ["jinn_text_of"];
+EXTERN "C" PROCEDURE cInputChecked(VAR e: CText1): BOOLEAN ["jinn_input_checked"];
+EXTERN "C" PROCEDURE cSubmitValue(VAR e: CSubmit; name: CSTRING): C.Pointer ["jinn_submit_value"];
+EXTERN "C" PROCEDURE cKeyPhaseName(phase: UINT32): C.Pointer ["jinn_key_phase_name"];
+EXTERN "C" PROCEDURE cPointerPhaseName(phase: UINT32): C.Pointer ["jinn_pointer_phase_name"];
+
+(* C text (NIL: empty) as a STRING. *)
+PROCEDURE Str(p: C.Pointer): STRING;
+VAR s: STRING;
+BEGIN
+  cText(p, s)
+RETURN s
+END Str;
+
+(* ---- positional storage (data only) ---- *)
+
+PROCEDURE VecNew(): Vec;
+VAR v: Vec;
+BEGIN
+  NEW(v)
+RETURN v
+END VecNew;
+
+(* Room for n positions; FALSE beyond Chunk * MaxBlocks. *)
+PROCEDURE VecReserve(v: Vec; n: INTEGER): BOOLEAN;
+VAR k: INTEGER; ok: BOOLEAN;
+BEGIN
+  ok := n <= Chunk * MaxBlocks;
+  IF ok & (n > 0) THEN
+    IF v.small = NIL THEN
+      NEW(v.small)
+    END;
+    IF (n > Chunk) & (v.dir = NIL) THEN
+      NEW(v.dir);
+      v.dir.b[0] := v.small
+    END;
+    IF v.dir # NIL THEN
+      k := 0;
+      WHILE k <= (n - 1) DIV Chunk DO
+        IF v.dir.b[k] = NIL THEN
+          NEW(v.dir.b[k])
+        END;
+        INC(k)
+      END
+    END
+  END
+RETURN ok
+END VecReserve;
+
+(* The block holding position i (reserved). *)
+PROCEDURE VecBlock(v: Vec; i: INTEGER): Block;
+VAR b: Block;
+BEGIN
+  IF v.dir = NIL THEN
+    b := v.small
+  ELSE
+    b := v.dir.b[i DIV Chunk]
+  END
+RETURN b
+END VecBlock;
+
+PROCEDURE VecAt(v: Vec; i: INTEGER): Item;
+VAR x: Item; b: Block;
+BEGIN
+  x := NIL;
+  IF (v # NIL) & (i >= 0) & (i < v.len) THEN
+    b := VecBlock(v, i);
+    x := b.items[i MOD Chunk]
+  END
+RETURN x
+END VecAt;
+
+PROCEDURE VecMark(v: Vec; i: INTEGER): SET;
+VAR m: SET; b: Block;
+BEGIN
+  m := {};
+  IF (v # NIL) & (i >= 0) & (i < v.len) THEN
+    b := VecBlock(v, i);
+    m := b.marks[i MOD Chunk]
+  END
+RETURN m
+END VecMark;
+
+PROCEDURE VecPut(v: Vec; i: INTEGER; x: Item; m: SET);
+VAR b: Block;
+BEGIN
+  b := VecBlock(v, i);
+  b.items[i MOD Chunk] := x;
+  b.marks[i MOD Chunk] := m
+END VecPut;
+
+(* Grow to n positions (new ones NIL), or forget those from n on. *)
+PROCEDURE VecSetLen(v: Vec; n: INTEGER): BOOLEAN;
+VAR ok: BOOLEAN; i: INTEGER;
+BEGIN
+  ok := VecReserve(v, n);
+  IF ok THEN
+    i := v.len;
+    WHILE i < n DO
+      VecPut(v, i, NIL, {});
+      INC(i)
+    END;
+    i := n;
+    WHILE i < v.len DO
+      VecPut(v, i, NIL, {});
+      INC(i)
+    END;
+    v.len := n
+  END
+RETURN ok
+END VecSetLen;
+
+PROCEDURE VecInsert(v: Vec; i: INTEGER; x: Item; m: SET): BOOLEAN;
+VAR ok: BOOLEAN; k: INTEGER;
+BEGIN
+  ok := (i >= 0) & (i <= v.len) & VecReserve(v, v.len + 1);
+  IF ok THEN
+    k := v.len;
+    WHILE k > i DO
+      VecPut(v, k, VecAt(v, k - 1), VecMark(v, k - 1));
+      DEC(k)
+    END;
+    INC(v.len);
+    VecPut(v, i, x, m)
+  END
+RETURN ok
+END VecInsert;
+
+PROCEDURE VecRemove(v: Vec; i: INTEGER);
+VAR k: INTEGER;
+BEGIN
+  k := i;
+  WHILE k < v.len - 1 DO
+    VecPut(v, k, VecAt(v, k + 1), VecMark(v, k + 1));
+    INC(k)
+  END;
+  VecPut(v, v.len - 1, NIL, {});
+  DEC(v.len)
+END VecRemove;
+
+(* The storage only (the items are freed by their owner). *)
+PROCEDURE VecFree(VAR v: Vec);
+VAR k: INTEGER;
+BEGIN
+  IF v # NIL THEN
+    IF v.dir # NIL THEN
+      k := 0;
+      WHILE k < MaxBlocks DO
+        IF v.dir.b[k] # NIL THEN
+          FREE(v.dir.b[k])
+        END;
+        INC(k)
+      END;
+      FREE(v.dir)
+    ELSIF v.small # NIL THEN
+      FREE(v.small)
+    END;
+    FREE(v);
+    v := NIL
+  END
+END VecFree;
+
+(* ---- last error ---- *)
+
+(* jinn_rt_invalid_argument. *)
+PROCEDURE InvalidArgument*(message: STRING): INTEGER;
+RETURN cInvalidArgument(message)
+END InvalidArgument;
+
+(* ---- ids ---- *)
+
+(* jinn_ids_new: ids from `first`. *)
+PROCEDURE IdsInit*(VAR ids: Ids; first: INTEGER);
+BEGIN
+  NEW(ids);
+  ids.h := cIdsNew(first);
+  ASSERT(ids.h # NIL)
+END IdsInit;
+
+(* jinn_ids_delete. *)
+PROCEDURE IdsFree*(VAR ids: Ids);
+BEGIN
+  IF ids # NIL THEN
+    cIdsDelete(ids.h);
+    FREE(ids);
+    ids := NIL
+  END
+END IdsFree;
+
+(* jinn_ids_after. *)
+PROCEDURE IdsAfter*(ids: Ids; doc: Document): INTEGER;
+RETURN cIdsAfter(ids.h, doc)
+END IdsAfter;
+
+(* jinn_ids_next. *)
+PROCEDURE IdsNext*(ids: Ids): INTEGER;
+RETURN cIdsNext(ids.h)
+END IdsNext;
+
+(* ---- scratch ---- *)
+
+(* jinn_scratch_new. *)
+PROCEDURE ScratchInit*(VAR sc: Scratch);
+BEGIN
+  NEW(sc);
+  sc.h := cScratchNew();
+  ASSERT(sc.h # NIL)
+END ScratchInit;
+
+(* jinn_scratch_delete. *)
+PROCEDURE ScratchFree*(VAR sc: Scratch);
+BEGIN
+  IF sc # NIL THEN
+    cScratchDelete(sc.h);
+    FREE(sc);
+    sc := NIL
+  END
+END ScratchFree;
+
+(* jinn_scratch_save (jinn_scratch_mark). *)
+PROCEDURE ScratchMark*(sc: Scratch; VAR m: Mark);
+BEGIN
+  cScratchSave(sc.h, m)
+END ScratchMark;
+
+(* jinn_scratch_restore (jinn_scratch_release). *)
+PROCEDURE ScratchRelease*(sc: Scratch; m: Mark);
+VAR t: Mark;
+BEGIN
+  t := m;
+  cScratchRestore(sc.h, t)
+END ScratchRelease;
+
+(* ---- expression semantics (jinn_reactor::fmt) ---- *)
+
+(* jinn_s_int. *)
+PROCEDURE SInt*(sc: Scratch; v: INTEGER): STRING;
+RETURN Str(cSInt(sc.h, v))
+END SInt;
+
+(* jinn_s_uint. *)
+PROCEDURE SUint*(sc: Scratch; v: INTEGER): STRING;
+RETURN Str(cSUint(sc.h, v))
+END SUint;
+
+(* jinn_s_float. *)
+PROCEDURE SFloat*(sc: Scratch; v: REAL): STRING;
+RETURN Str(cSFloat(sc.h, v))
+END SFloat;
+
+(* jinn_s_bool. *)
+PROCEDURE SBool*(v: BOOLEAN): STRING;
+RETURN Str(cSBool(v))
+END SBool;
+
+(* jinn_s_fixed. *)
+PROCEDURE SFixed*(sc: Scratch; v: REAL; digits: INTEGER): STRING;
+RETURN Str(cSFixed(sc.h, v, digits))
+END SFixed;
+
+(* jinn_s_upper. *)
+PROCEDURE SUpper*(sc: Scratch; s: STRING): STRING;
+RETURN Str(cSUpper(sc.h, s))
+END SUpper;
+
+(* jinn_s_lower. *)
+PROCEDURE SLower*(sc: Scratch; s: STRING): STRING;
+RETURN Str(cSLower(sc.h, s))
+END SLower;
+
+(* jinn_plural (on scratch copies: C returns one of them). *)
+PROCEDURE Plural*(sc: Scratch; n: INTEGER; one, many: STRING): STRING;
+RETURN Str(cPlural(n, cSDup(sc.h, one), cSDup(sc.h, many)))
+END Plural;
+
+(* jinn_or_default (on scratch copies). *)
+PROCEDURE OrDefault*(sc: Scratch; s, fallback: STRING): STRING;
+RETURN Str(cOrDefault(cSDup(sc.h, s), cSDup(sc.h, fallback)))
+END OrDefault;
+
+(* jinn_class_push (on scratch copies). *)
+PROCEDURE ClassPush*(sc: Scratch; classList, more: STRING): STRING;
+RETURN Str(cClassPush(sc.h, cSDup(sc.h, classList), cSDup(sc.h, more)))
+END ClassPush;
+
+(* jinn_class_toggle (on scratch copies). *)
+PROCEDURE ClassToggle*(sc: Scratch; classList, name: STRING; on: BOOLEAN): STRING;
+RETURN Str(cClassToggle(sc.h, cSDup(sc.h, classList), cSDup(sc.h, name), on))
+END ClassToggle;
+
+(* jinn_add, jinn_sub, jinn_mul, jinn_div, jinn_rem, jinn_neg: wrapping
+   integer arithmetic, division and remainder by zero give 0. *)
+PROCEDURE Add*(a, b: INTEGER): INTEGER;
+RETURN cAdd(a, b)
+END Add;
+
+PROCEDURE Sub*(a, b: INTEGER): INTEGER;
+RETURN cSub(a, b)
+END Sub;
+
+PROCEDURE Mul*(a, b: INTEGER): INTEGER;
+RETURN cMul(a, b)
+END Mul;
+
+PROCEDURE Div*(a, b: INTEGER): INTEGER;
+RETURN cDiv(a, b)
+END Div;
+
+PROCEDURE Rem*(a, b: INTEGER): INTEGER;
+RETURN cRem(a, b)
+END Rem;
+
+PROCEDURE Neg*(a: INTEGER): INTEGER;
+RETURN cNeg(a)
+END Neg;
+
+(* fmod from libm (the C backend's float `%`). *)
+PROCEDURE FMod*(a, b: REAL): REAL;
+RETURN cFMod(a, b)
+END FMod;
+
+(* ---- patches ---- *)
+
+(* jinn_flush_new, and the jinn_cx its Cx values use. *)
+PROCEDURE FlushInit*(VAR f: Flush);
+BEGIN
+  NEW(f);
+  f.h := cFlushNew();
+  f.cx := cCxNew();
+  ASSERT((f.h # NIL) & (f.cx # NIL))
+END FlushInit;
+
+(* jinn_flush_delete, jinn_cx_delete. *)
+PROCEDURE FlushFree*(VAR f: Flush);
+BEGIN
+  IF f # NIL THEN
+    cFlushDelete(f.h);
+    cCxDelete(f.cx);
+    FREE(f);
+    f := NIL
+  END
+END FlushFree;
+
+(* jinn_flush_begin. *)
+PROCEDURE FlushBegin*(f: Flush);
+BEGIN
+  cFlushBegin(f.h)
+END FlushBegin;
+
+(* jinn_flush_commit_with_barrier. *)
+PROCEDURE FlushCommitWithBarrier*(f: Flush; doc: Document; VAR revision: INTEGER;
+                                  forceRevision: BOOLEAN): INTEGER;
+RETURN cFlushCommitWithBarrier(f.h, doc, revision, forceRevision)
+END FlushCommitWithBarrier;
+
+(* jinn_flush_last_patch: FALSE when there is none (C returns NULL). *)
+PROCEDURE FlushLastPatch*(f: Flush; VAR json: BYTES): BOOLEAN;
+VAR p: C.Pointer; n: INTEGER;
+BEGIN
+  n := 0;
+  p := cFlushLastPatch(f.h, n);
+  cBytes(p, n, json)
+RETURN p # NIL
+END FlushLastPatch;
+
+(* jinn_adoptions_valid. *)
+PROCEDURE AdoptionsValid*(a: Adoptions): BOOLEAN;
+VAR t: Adoptions;
+BEGIN
+  t := a
+RETURN cAdoptionsValid(t)
+END AdoptionsValid;
+
+(* ---- the op builder ---- *)
+
+(* jinn_cx_init on the flush's jinn_cx. The user pointer stays here. *)
+PROCEDURE CxInit*(VAR cx: Cx; ids: Ids; f: Flush; sc: Scratch; user: User);
+BEGIN
+  cx.h := f.cx;
+  cx.ids := ids;
+  cx.flush := f;
+  cx.scratch := sc;
+  cx.user := user;
+  cCxInit(cx.h, ids.h, f.h, sc.h, NIL)
+END CxInit;
+
+(* jinn_cx_ids, jinn_cx_scratch, jinn_cx_user: the values CxInit stored. *)
+PROCEDURE CxIds*(cx: Cx): Ids;
+RETURN cx.ids
+END CxIds;
+
+PROCEDURE CxScratch*(cx: Cx): Scratch;
+RETURN cx.scratch
+END CxScratch;
+
+PROCEDURE CxUser*(cx: Cx): User;
+RETURN cx.user
+END CxUser;
+
+(* jinn_cx_element. *)
+PROCEDURE CxElement*(VAR cx: Cx; tag: STRING): INTEGER;
+RETURN cCxElement(cx.h, tag)
+END CxElement;
+
+(* jinn_cx_element_ns. *)
+PROCEDURE CxElementNs*(VAR cx: Cx; tag, ns: STRING): INTEGER;
+RETURN cCxElementNs(cx.h, tag, ns)
+END CxElementNs;
+
+(* jinn_cx_text. *)
+PROCEDURE CxText*(VAR cx: Cx; text: STRING): INTEGER;
+RETURN cCxText(cx.h, text)
+END CxText;
+
+(* jinn_cx_attr. *)
+PROCEDURE CxAttr*(VAR cx: Cx; id: INTEGER; name, value: STRING);
+BEGIN
+  cCxAttr(cx.h, id, name, value)
+END CxAttr;
+
+(* jinn_cx_remove_attr. *)
+PROCEDURE CxRemoveAttr*(VAR cx: Cx; id: INTEGER; name: STRING);
+BEGIN
+  cCxRemoveAttr(cx.h, id, name)
+END CxRemoveAttr;
+
+(* jinn_cx_flag. *)
+PROCEDURE CxFlag*(VAR cx: Cx; id: INTEGER; name: STRING; on, was: BOOLEAN);
+BEGIN
+  cCxFlag(cx.h, id, name, on, was)
+END CxFlag;
+
+(* jinn_cx_flag_write. *)
+PROCEDURE CxFlagWrite*(VAR cx: Cx; id: INTEGER; name: STRING; on, was: BOOLEAN);
+BEGIN
+  cCxFlagWrite(cx.h, id, name, on, was)
+END CxFlagWrite;
+
+(* jinn_cx_set_text. *)
+PROCEDURE CxSetText*(VAR cx: Cx; id: INTEGER; text: STRING);
+BEGIN
+  cCxSetText(cx.h, id, text)
+END CxSetText;
+
+(* jinn_cx_write_text_replacements. *)
+PROCEDURE CxWriteTextReplacements*(VAR cx: Cx);
+BEGIN
+  cCxWriteTextReplacements(cx.h)
+END CxWriteTextReplacements;
+
+(* jinn_cx_adopt. *)
+PROCEDURE CxAdopt*(VAR cx: Cx; a: Adoptions);
+VAR t: Adoptions;
+BEGIN
+  t := a;
+  cCxAdopt(cx.h, t)
+END CxAdopt;
+
+(* jinn_cx_choice_tracking. *)
+PROCEDURE CxChoiceTracking*(cx: Cx): BOOLEAN;
+RETURN cCxChoiceTracking(cx.h)
+END CxChoiceTracking;
+
+(* jinn_cx_adoption_tracking. *)
+PROCEDURE CxAdoptionTracking*(cx: Cx): BOOLEAN;
+RETURN cCxAdoptionTracking(cx.h)
+END CxAdoptionTracking;
+
+(* jinn_cx_choice_acknowledged. *)
+PROCEDURE CxChoiceAcknowledged*(cx: Cx; id: INTEGER; name: STRING): BOOLEAN;
+RETURN cCxChoiceAcknowledged(cx.h, id, name)
+END CxChoiceAcknowledged;
+
+(* jinn_cx_choice_checked. *)
+PROCEDURE CxChoiceChecked*(VAR cx: Cx; id: INTEGER; checked: BOOLEAN): BOOLEAN;
+RETURN cCxChoiceChecked(cx.h, id, checked)
+END CxChoiceChecked;
+
+(* jinn_cx_insert. *)
+PROCEDURE CxInsert*(VAR cx: Cx; parent, id, before: INTEGER);
+BEGIN
+  cCxInsert(cx.h, parent, id, before)
+END CxInsert;
+
+(* jinn_cx_append. *)
+PROCEDURE CxAppend*(VAR cx: Cx; parent, id: INTEGER);
+BEGIN
+  cCxAppend(cx.h, parent, id)
+END CxAppend;
+
+(* jinn_cx_remove. *)
+PROCEDURE CxRemove*(VAR cx: Cx; id: INTEGER);
+BEGIN
+  cCxRemove(cx.h, id)
+END CxRemove;
+
+(* jinn_cx_fail_duplicate. *)
+PROCEDURE CxFailDuplicate*(VAR cx: Cx; list, key: STRING);
+BEGIN
+  cCxFailDuplicate(cx.h, list, key)
+END CxFailDuplicate;
+
+(* jinn_cx_fail_duplicate_int. *)
+PROCEDURE CxFailDuplicateInt*(VAR cx: Cx; list: STRING; key: INTEGER);
+BEGIN
+  cCxFailDuplicateInt(cx.h, list, key)
+END CxFailDuplicateInt;
+
+(* jinn_cx_oom. *)
+PROCEDURE CxOom*(VAR cx: Cx);
+BEGIN
+  cCxOom(cx.h)
+END CxOom;
+
+(* jinn_cx_failed. *)
+PROCEDURE CxFailed*(cx: Cx): BOOLEAN;
+RETURN cCxFailed(cx.h)
+END CxFailed;
+
+(* jinn_cx_status. *)
+PROCEDURE CxStatus*(cx: Cx): INTEGER;
+RETURN cCxStatus(cx.h)
+END CxStatus;
+
+(* jinn_cx_error_message. *)
+PROCEDURE CxErrorMessage*(cx: Cx): STRING;
+RETURN Str(cCxErrorMessage(cx.h))
+END CxErrorMessage;
+
+(* ---- lists (Oberon storage; C has no part in them) ---- *)
+
+(* An empty list. *)
+PROCEDURE ListInit*(VAR l: List);
+BEGIN
+  l.v := VecNew()
+END ListInit;
+
+(* How many items. *)
+PROCEDURE ListLen*(l: List): INTEGER;
+VAR n: INTEGER;
+BEGIN
+  n := 0;
+  IF l.v # NIL THEN
+    n := l.v.len
+  END
+RETURN n
+END ListLen;
+
+(* Item i; NIL out of range. *)
+PROCEDURE ListAt*(l: List; i: INTEGER): Item;
+RETURN VecAt(l.v, i)
+END ListAt;
+
+(* The fields of item i changed since the last clean. *)
+PROCEDURE ListMark*(l: List; i: INTEGER): SET;
+RETURN VecMark(l.v, i)
+END ListMark;
+
+(* Forget every item's changes (once rendered). *)
+PROCEDURE ListClean*(VAR l: List);
+VAR i: INTEGER;
+BEGIN
+  i := 0;
+  WHILE i < ListLen(l) DO
+    VecPut(l.v, i, VecAt(l.v, i), {});
+    INC(i)
+  END
+END ListClean;
+
+(* Insert `it` (which the list then owns) at i, all fields changed. *)
+PROCEDURE ListInsert*(VAR l: List; i: INTEGER; it: Item): BOOLEAN;
+RETURN VecInsert(l.v, i, it, AllFields)
+END ListInsert;
+
+(* Move item i out into `out` and close the gap. *)
+PROCEDURE ListRemove*(VAR l: List; i: INTEGER; VAR out: Item): BOOLEAN;
+VAR ok: BOOLEAN;
+BEGIN
+  out := NIL;
+  ok := (i >= 0) & (i < ListLen(l));
+  IF ok THEN
+    out := VecAt(l.v, i);
+    VecRemove(l.v, i)
+  END
+RETURN ok
+END ListRemove;
+
+(* Swap items i and j with their marks. *)
+PROCEDURE ListSwap*(VAR l: List; i, j: INTEGER): BOOLEAN;
+VAR ok: BOOLEAN; x: Item; m: SET;
+BEGIN
+  ok := (i >= 0) & (i < ListLen(l)) & (j >= 0) & (j < ListLen(l));
+  IF ok & (i # j) THEN
+    x := VecAt(l.v, i);
+    m := VecMark(l.v, i);
+    VecPut(l.v, i, VecAt(l.v, j), VecMark(l.v, j));
+    VecPut(l.v, j, x, m)
+  END
+RETURN ok
+END ListSwap;
+
+(* Item i, its `mask` fields marked changed; NIL out of range. *)
+PROCEDURE ListTouch*(VAR l: List; i: INTEGER; mask: SET): Item;
+VAR x: Item;
+BEGIN
+  x := NIL;
+  IF (i >= 0) & (i < ListLen(l)) THEN
+    x := VecAt(l.v, i);
+    VecPut(l.v, i, x, VecMark(l.v, i) + mask)
+  END
+RETURN x
+END ListTouch;
+
+(* Forget the items (free them first). *)
+PROCEDURE ListClear*(VAR l: List);
+BEGIN
+  IF VecSetLen(l.v, 0) THEN
+  END
+END ListClear;
+
+(* The storage (free the items first). *)
+PROCEDURE ListFree*(VAR l: List);
+BEGIN
+  VecFree(l.v)
+END ListFree;
+
+(* ---- keyed rows (the diff runs in C) ---- *)
+
+(* jinn_rows_new and jinn_key_feed_new. *)
+PROCEDURE RowsInit*(VAR r: Rows; textKeys: BOOLEAN);
+BEGIN
+  r.h := cRowsNew(textKeys);
+  r.feed := cFeedNew();
+  ASSERT((r.h # NIL) & (r.feed # NIL));
+  r.cur := VecNew();
+  r.next := VecNew()
+END RowsInit;
+
+(* jinn_rows_delete, jinn_key_feed_delete (remove or drop the rows first). *)
+PROCEDURE RowsFree*(VAR r: Rows);
+BEGIN
+  cRowsDelete(r.h);
+  cFeedDelete(r.feed);
+  r.h := NIL;
+  r.feed := NIL;
+  VecFree(r.cur);
+  VecFree(r.next)
+END RowsFree;
+
+(* jinn_rows_len. *)
+PROCEDURE RowsLen*(r: Rows): INTEGER;
+RETURN cRowsLen(r.h)
+END RowsLen;
+
+(* Rendered row i; NIL out of range. *)
+PROCEDURE RowsRow*(r: Rows; i: INTEGER): Row;
+VAR x: Item; row: Row;
+BEGIN
+  row := NIL;
+  x := VecAt(r.cur, i);
+  IF x # NIL THEN
+    row := x(Row)
+  END
+RETURN row
+END RowsRow;
+
+(* jinn_rows_key_text / jinn_rows_key_int: the key of rendered row i. *)
+PROCEDURE RowsKey*(r: Rows; i: INTEGER; VAR k: RowKey);
+BEGIN
+  k.i := 0;
+  IF ~cRowsKeyText(r.h, i, k.s) THEN
+    k.i := cRowsKeyInt(r.h, i)
+  END
+END RowsKey;
+
+(* jinn_rows_index_text: the rendered row with this key, or NIL. *)
+PROCEDURE RowsFindText*(r: Rows; key: STRING): Row;
+VAR at: INTEGER; row: Row;
+BEGIN
+  row := NIL;
+  at := 0;
+  IF cRowsIndexText(r.h, key, at) THEN
+    row := RowsRow(r, at)
+  END
+RETURN row
+END RowsFindText;
+
+(* jinn_rows_index_int. *)
+PROCEDURE RowsFindInt*(r: Rows; key: INTEGER): Row;
+VAR at: INTEGER; row: Row;
+BEGIN
+  row := NIL;
+  at := 0;
+  IF cRowsIndexInt(r.h, key, at) THEN
+    row := RowsRow(r, at)
+  END
+RETURN row
+END RowsFindInt;
+
+(* jinn_key_feed_begin: start the new key sequence. *)
+PROCEDURE RowsBegin*(VAR r: Rows);
+BEGIN
+  cFeedBegin(r.feed)
+END RowsBegin;
+
+(* jinn_key_feed_push_text: RowsOk, RowsInvalid (0X) or RowsOom. *)
+PROCEDURE RowsPushText*(VAR r: Rows; key: STRING): INTEGER;
+RETURN cFeedPushText(r.feed, key)
+END RowsPushText;
+
+(* jinn_key_feed_push_int: RowsOk or RowsOom. *)
+PROCEDURE RowsPushInt*(VAR r: Rows; key: INTEGER): INTEGER;
+RETURN cFeedPushInt(r.feed, key)
+END RowsPushInt;
+
+(* jinn_rows_reconcile_keys with the pushed keys: RowsOk, RowsDuplicate
+   (dup: the repeating position) or RowsOom, nothing changed unless RowsOk. *)
+PROCEDURE RowsCommit*(VAR r: Rows; VAR dup: INTEGER): INTEGER;
+VAR res: INTEGER;
+BEGIN
+  dup := 0;
+  res := cRowsReconcileKeys(r.h, r.feed, dup);
+  IF (res = RowsOk) & ~VecSetLen(r.next, cFeedLen(r.feed)) THEN
+    res := RowsOom
+  END
+RETURN res
+END RowsCommit;
+
+(* jinn_rows_pop_removed_index: a row no longer present. *)
+PROCEDURE RowsPopRemoved*(VAR r: Rows; VAR row: Row): BOOLEAN;
+VAR old: INTEGER; ok: BOOLEAN;
+BEGIN
+  row := NIL;
+  old := 0;
+  ok := cRowsPopRemovedIndex(r.h, old);
+  IF ok THEN
+    row := RowsRow(r, old);
+    VecPut(r.cur, old, NIL, {})
+  END
+RETURN ok
+END RowsPopRemoved;
+
+(* jinn_rows_item_mask. *)
+PROCEDURE RowsItemMask*(r: Rows; j: INTEGER; mask: SET): SET;
+RETURN BITS(cRowsItemMask(r.h, j, ORD(mask)))
+END RowsItemMask;
+
+(* jinn_rows_take_index: the slot of new position j and, unless SlotNew,
+   the existing row. *)
+PROCEDURE RowsTake*(VAR r: Rows; j: INTEGER; VAR row: Row): INTEGER;
+VAR old, slot: INTEGER;
+BEGIN
+  row := NIL;
+  old := 0;
+  slot := cRowsTakeIndex(r.h, j, old);
+  IF slot # SlotNew THEN
+    row := RowsRow(r, old);
+    VecPut(r.cur, old, NIL, {})
+  END
+RETURN slot
+END RowsTake;
+
+(* The row at new position j. *)
+PROCEDURE RowsPut*(VAR r: Rows; j: INTEGER; row: Row);
+BEGIN
+  VecPut(r.next, j, row, {})
+END RowsPut;
+
+(* jinn_rows_finish: the new positions become the rendered ones. *)
+PROCEDURE RowsFinish*(VAR r: Rows);
+VAR v: Vec;
+BEGIN
+  cRowsFinish(r.h);
+  v := r.cur;
+  r.cur := r.next;
+  r.next := v;
+  IF VecSetLen(r.next, 0) THEN
+  END
+END RowsFinish;
+
+(* ---- events ---- *)
+
+(* jinn_event_parse (on a jinn_event_new), then jinn_event_head. When it
+   fails the event is deleted here (EventFree is then not needed). *)
+PROCEDURE EventParse*(VAR ev: Event; json: BYTES): INTEGER;
+VAR res: INTEGER;
+BEGIN
+  ev.h := cEventNew();
+  ASSERT(ev.h # NIL);
+  ev.target := 0;
+  ev.revision := 0;
+  res := cEventParse(ev.h, json);
+  ev.kind := cEventHead(ev.h, ev.target, ev.revision);
+  IF res # StatusOk THEN
+    cEventDelete(ev.h);
+    ev.h := NIL
+  END
+RETURN res
+END EventParse;
+
+(* jinn_event_delete. *)
+PROCEDURE EventFree*(VAR ev: Event);
+BEGIN
+  cEventDelete(ev.h);
+  ev.h := NIL
+END EventFree;
+
+(* jinn_<type>_of: TRUE iff `ev` is of that type, `out` filled (text copied
+   into STRING). *)
+PROCEDURE ActivateOf*(ev: Event; VAR out: Activate): BOOLEAN;
+VAR c: CBase; ok: BOOLEAN;
+BEGIN
+  ok := cActivateOf(ev.h, c);
+  out.target := c.target;
+  out.revision := c.revision
+RETURN ok
+END ActivateOf;
+
+PROCEDURE FocusOf*(ev: Event; VAR out: Focus): BOOLEAN;
+VAR c: CBase; ok: BOOLEAN;
+BEGIN
+  ok := cFocusOf(ev.h, c);
+  out.target := c.target;
+  out.revision := c.revision
+RETURN ok
+END FocusOf;
+
+PROCEDURE BlurOf*(ev: Event; VAR out: Blur): BOOLEAN;
+VAR c: CBase; ok: BOOLEAN;
+BEGIN
+  ok := cBlurOf(ev.h, c);
+  out.target := c.target;
+  out.revision := c.revision
+RETURN ok
+END BlurOf;
+
+PROCEDURE CloseOf*(ev: Event; VAR out: Close): BOOLEAN;
+VAR c: CBase; ok: BOOLEAN;
+BEGIN
+  ok := cCloseOf(ev.h, c);
+  out.target := c.target;
+  out.revision := c.revision
+RETURN ok
+END CloseOf;
+
+PROCEDURE InputOf*(ev: Event; VAR out: Input): BOOLEAN;
+VAR ok: BOOLEAN;
+BEGIN
+  ok := cInputOf(ev.h, out.c);
+  out.target := out.c.target;
+  out.revision := out.c.revision;
+  out.value := Str(out.c.s)
+RETURN ok
+END InputOf;
+
+PROCEDURE SubmitOf*(ev: Event; VAR out: Submit): BOOLEAN;
+VAR ok: BOOLEAN;
+BEGIN
+  ok := cSubmitOf(ev.h, out.c);
+  out.target := out.c.target;
+  out.revision := out.c.revision;
+  out.count := out.c.n
+RETURN ok
+END SubmitOf;
+
+PROCEDURE KeyOf*(ev: Event; VAR out: Key): BOOLEAN;
+VAR c: CKey; ok: BOOLEAN;
+BEGIN
+  ok := cKeyOf(ev.h, c);
+  out.target := c.target;
+  out.revision := c.revision;
+  out.key := Str(c.key);
+  out.phase := c.phase;
+  out.modifiers := c.modifiers;
+  out.repeat := c.repeat;
+  out.composing := c.composing;
+  out.hasTime := c.hasTime;
+  out.timeMs := c.timeMs
+RETURN ok
+END KeyOf;
+
+PROCEDURE PointerOf*(ev: Event; VAR out: Pointer): BOOLEAN;
+VAR c: CPointer; ok: BOOLEAN;
+BEGIN
+  ok := cPointerOf(ev.h, c);
+  out.hasGeometrySerial := c.hasGeometrySerial;
+  out.geometrySerial := c.geometrySerial;
+  out.target := c.target;
+  out.revision := c.revision;
+  out.x := c.x;
+  out.y := c.y;
+  out.button := c.button;
+  out.phase := c.phase;
+  out.modifiers := c.modifiers;
+  out.hasTime := c.hasTime;
+  out.timeMs := c.timeMs
+RETURN ok
+END PointerOf;
+
+PROCEDURE ToggleOf*(ev: Event; VAR out: Toggle): BOOLEAN;
+VAR c: CToggle; ok: BOOLEAN;
+BEGIN
+  ok := cToggleOf(ev.h, c);
+  out.target := c.target;
+  out.revision := c.revision;
+  out.open := c.open
+RETURN ok
+END ToggleOf;
+
+PROCEDURE ScrollOf*(ev: Event; VAR out: Scroll): BOOLEAN;
+VAR c: CScroll; ok: BOOLEAN;
+BEGIN
+  ok := cScrollOf(ev.h, c);
+  out.target := c.target;
+  out.revision := c.revision;
+  out.x := c.x;
+  out.y := c.y
+RETURN ok
+END ScrollOf;
+
+PROCEDURE RangeActionOf*(ev: Event; VAR out: RangeAction): BOOLEAN;
+VAR c: CText1; ok: BOOLEAN;
+BEGIN
+  ok := cRangeActionOf(ev.h, c);
+  out.target := c.target;
+  out.revision := c.revision;
+  out.action := Str(c.s)
+RETURN ok
+END RangeActionOf;
+
+PROCEDURE TextOf*(ev: Event; VAR out: Text): BOOLEAN;
+VAR c: CText2; ok: BOOLEAN;
+BEGIN
+  ok := cTextOf(ev.h, c);
+  out.target := c.target;
+  out.revision := c.revision;
+  out.text := Str(c.text);
+  out.source := Str(c.source)
+RETURN ok
+END TextOf;
+
+(* jinn_input_checked. *)
+PROCEDURE InputChecked*(e: Input): BOOLEAN;
+VAR c: CText1;
+BEGIN
+  c := e.c
+RETURN cInputChecked(c)
+END InputChecked;
+
+(* jinn_submit_value: FALSE when no control has that name (C: NULL). *)
+PROCEDURE SubmitValue*(e: Submit; name: STRING; VAR value: STRING): BOOLEAN;
+VAR c: CSubmit; p: C.Pointer;
+BEGIN
+  c := e.c;
+  p := cSubmitValue(c, name);
+  value := Str(p)
+RETURN p # NIL
+END SubmitValue;
+
+(* jinn_key_phase_name, jinn_pointer_phase_name. *)
+PROCEDURE KeyPhaseName*(phase: INTEGER): STRING;
+RETURN Str(cKeyPhaseName(phase))
+END KeyPhaseName;
+
+PROCEDURE PointerPhaseName*(phase: INTEGER): STRING;
+RETURN Str(cPointerPhaseName(phase))
+END PointerPhaseName;
+
+(* `event.geometry_serial` of a pointer view: jinn_s_uint of the serial when
+   present, else "" (the C backend writes this inline). *)
+PROCEDURE PointerGeometrySerial*(sc: Scratch; e: Pointer): STRING;
+VAR s: STRING;
+BEGIN
+  s := "";
+  IF e.hasGeometrySerial THEN
+    s := SUint(sc, e.geometrySerial)
+  END
+RETURN s
+END PointerGeometrySerial;
+
+END Jinn.Rt.

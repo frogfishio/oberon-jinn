@@ -1,0 +1,158 @@
+module Jinn::Bosun.
+use Bosun::Tasks.
+
+export check -> Text [
+  run named: "pack" program: "gritpack" args: #( "pack", "--output", ".bosun/jinn.capsule" ) timeout: 1min.
+  ret "check".
+].
+
+export test compiler: Text scratch: Text suite: Text -> Text [
+  run named: "suite" program: "test" args: #( suite, "=", "interface", "-o", suite, "=", "missing" ) timeout: 5s.
+  work := scratch append: "/work".
+  lib := work append: "/jinn".
+  app := work append: "/client".
+  run named: "work" program: "mkdir" args: #( work ) after: #( "suite" ) timeout: 5s.
+  run named: "members" program: "mkdir" args: #( lib, app ) after: #( "work" ) timeout: 5s.
+  run named: "library" program: "cp" args: #( "-R", "src", "gritpack.toml", "README.md", "LICENSE", lib ) after: #( "members" ) timeout: 10s.
+  fixture := "tests/" append: suite.
+  run named: "client" program: "cp" args: #( "-R", (fixture append: "/src"), (fixture append: "/gritpack.toml"), app ) after: #( "library" ) timeout: 10s.
+  run named: "workspace" program: "gritpack" args: #( "workspace", "init", "--path", work ) after: #( "client" ) timeout: 30s.
+  (suite = "interface") ifTrue: [ run named: "interface" program: compiler args: #( "check", work ) after: #( "workspace" ) timeout: 2min. ].
+  (suite = "missing") ifTrue: [ run named: "missing marker" program: "sh" args: #( "tests/expect-missing.sh", compiler, work, (scratch append: "/missing.log") ) after: #( "workspace" ) timeout: 2min. ].
+  ret "test".
+].
+
+export generated compiler: Text scratch: Text page: Text installed: Text -> Text [
+  root := projectPath of: ".".
+  run named: "generated check" program: "sh" args: #( "tests/generated-check.sh", compiler, page, root, scratch, installed ) timeout: 2min.
+  ret "generated".
+].
+
+export abi sdk: Text scratch: Text kind: Text -> Text [
+  run named: "SDK identity" program: "sh" args: #( "tests/sdk-pin.sh", sdk ) timeout: 30s.
+  run named: "kind" program: "test" args: #( kind, "=", "renderer", "-o", kind, "=", "runtime" ) after: #( "SDK identity" ) timeout: 5s.
+  exe := scratch append: "/abi".
+  run named: "compile" program: "cc" args: #( "tests/abi.c", ("-I" append: (sdk append: "/include")), ("-L" append: (sdk append: "/lib")), ("-Wl,-rpath," append: (sdk append: "/lib")), "-ljinn", "-o", exe ) after: #( "kind" ) timeout: 1min.
+  run named: "probe" program: exe args: #( kind ) after: #( "compile" ) timeout: 30s.
+  ret "abi".
+].
+
+export symbols sdk: Text scratch: Text -> Text [
+  run named: "SDK identity" program: "sh" args: #( "tests/sdk-pin.sh", sdk ) timeout: 30s.
+  run named: "runtime symbols" program: "sh" args: #( "tests/symbols.sh", (sdk append: "/lib/libjinn.so"), "src/Jinn/Rt.ob", scratch ) after: #( "SDK identity" ) timeout: 30s.
+  ret "symbols".
+].
+
+listcase compiler: Text scratch: Text sdk: Text profile: Text allocator: Text fault: Text -> Text [
+  run named: "profile" program: "test" args: #( profile, "=", "debug", "-o", profile, "=", "optimized" ) timeout: 5s.
+  run named: "SDK identity" program: "sh" args: #( "tests/sdk-pin.sh", sdk ) after: #( "profile" ) timeout: 30s.
+  run named: "allocator" program: "test" args: #( allocator, "=", "native", "-o", allocator, "=", "arena" ) after: #( "SDK identity" ) timeout: 5s.
+  work := scratch append: "/work".
+  lib := work append: "/jinn".
+  app := work append: "/client".
+  exe := scratch append: "/list".
+  run named: "work" program: "mkdir" args: #( work ) after: #( "allocator" ) timeout: 5s.
+  run named: "members" program: "mkdir" args: #( lib, app ) after: #( "work" ) timeout: 5s.
+  run named: "library" program: "cp" args: #( "-R", "src", "gritpack.toml", "README.md", "LICENSE", lib ) after: #( "members" ) timeout: 10s.
+  prior := "library".
+  (fault = "mark") ifTrue: [
+    run named: "plant mark" program: "sh" args: #( "tests/plant.sh", (lib append: "/src/Jinn/Rt.ob"), "RETURN VecInsert(l.v, i, it, AllFields)", "RETURN VecInsert(l.v, i, it, {})" ) after: #( prior ) timeout: 10s.
+    prior := "plant mark".
+  ].
+  run named: "client" program: "cp" args: #( "-R", "tests/list/src", "tests/list/gritpack.toml", app ) after: #( prior ) timeout: 10s.
+  prior := "client".
+  (fault = "wrong") ifTrue: [
+    run named: "wrong oracle" program: "sh" args: #( "tests/plant.sh", (app append: "/src/Main.ob"), "ASSERT(Rt.ListMark(list, 64) = Rt.AllFields)", "ASSERT(Rt.ListMark(list, 64) = {})" ) after: #( prior ) timeout: 10s.
+    prior := "wrong oracle".
+  ].
+  run named: "workspace" program: "gritpack" args: #( "workspace", "init", "--path", work ) after: #( prior ) timeout: 30s.
+  flags := #( "build", work, "--object", (sdk append: "/lib/libjinn.so"), "--crt", "-lm", "-lc", "--heap-stats", "-o", exe ).
+  (profile = "optimized") ifTrue: [ flags := flags push: "-O" ].
+  flags := (flags push: "--heap") push: allocator.
+  run named: "build" program: compiler args: flags after: #( "workspace" ) timeout: 2min.
+  run named: "identity" program: "sha256sum" args: #( compiler, exe ) after: #( "build" ) timeout: 10s.
+  run named: "list and cleanup" program: "sh" args: #( "tests/list-run.sh", sdk, exe, (scratch append: "/heap.log") ) after: #( "identity" ) timeout: 30s.
+  ret "listcheck".
+].
+
+export listcheck compiler: Text scratch: Text sdk: Text profile: Text allocator: Text -> Text [
+  ret listcase compiler: compiler scratch: scratch sdk: sdk profile: profile allocator: allocator fault: "".
+].
+
+export mutate compiler: Text scratch: Text sdk: Text profile: Text allocator: Text fault: Text -> Text [
+  run named: "fault" program: "test" args: #( fault, "=", "mark", "-o", fault, "=", "wrong" ) timeout: 5s.
+  ret listcase compiler: compiler scratch: scratch sdk: sdk profile: profile allocator: allocator fault: fault.
+].
+
+export replay compiler: Text scratch: Text sdk: Text page: Text fonts: Text expected: Text profile: Text installed: Text allocator: Text -> Text [
+  root := projectPath of: ".".
+  run named: "external reference replay" program: "sh" args: #( "tests/replay.sh", compiler, scratch, page, sdk, fonts, expected, root, profile, installed, allocator ) timeout: 3min.
+  ret "replay".
+].
+
+export install compiler: Text scratch: Text hub: Text ca: Text path: Text -> Text [
+  root := projectPath of: ".".
+  base := scratch append: "/staging".
+  app := base append: "/client".
+  envpath := "PATH=" append: path.
+  home := "HOME=" append: (base append: "/first-home").
+  gp := "GRITPACK_HOME=" append: (base append: "/first-gp").
+  cache := "XDG_CACHE_HOME=" append: (base append: "/first-cache").
+  run named: "fresh" program: "mkdir" args: #( base ) timeout: 10s.
+  run named: "directories" program: "mkdir" args: #( app, (app append: "/src"), (base append: "/first-home"), (base append: "/first-gp"), (base append: "/first-cache") ) after: #( "fresh" ) timeout: 10s.
+  run named: "manifest" program: "cp" args: #( "examples/gritpack.toml", (app append: "/gritpack.toml") ) after: #( "directories" ) timeout: 10s.
+  run named: "install" program: "env" args: #( "-i", "-C", app, envpath, home, gp, cache, "gritpack", "add", "@oberon/jinn", "=0.1.0", "--hub", hub, "--ca", ca ) after: #( "manifest" ) timeout: 2min.
+  run named: "verify" program: "env" args: #( "-i", "-C", app, envpath, home, gp, cache, "gritpack", "verify" ) after: #( "install" ) timeout: 30s.
+  run named: "lock digest" program: "awk" args: #( "-v", ("capsule=" append: (root append: "/.bosun/jinn.capsule")), "-v", ("output=" append: (base append: "/capsule.sha256")), "-f", "tests/staging-lock.awk", (app append: "/gritpack.lock") ) after: #( "verify" ) timeout: 10s.
+  run named: "capsule" program: "sha256sum" args: #( "-c", (base append: "/capsule.sha256") ) after: #( "lock digest" ) timeout: 10s.
+  run named: "compare README.md" program: "diff" args: #( "-r", "README.md", (app append: "/packages/@oberon/jinn/README.md") ) after: #( "capsule" ) timeout: 10s.
+  run named: "compare LICENSE" program: "diff" args: #( "-r", "LICENSE", (app append: "/packages/@oberon/jinn/LICENSE") ) after: #( "compare README.md" ) timeout: 10s.
+  run named: "compare gritpack.toml" program: "diff" args: #( "-r", "gritpack.toml", (app append: "/packages/@oberon/jinn/gritpack.toml") ) after: #( "compare LICENSE" ) timeout: 10s.
+  run named: "compare src" program: "diff" args: #( "-r", "src", (app append: "/packages/@oberon/jinn/src") ) after: #( "compare gritpack.toml" ) timeout: 10s.
+  run named: "save lock" program: "cp" args: #( (app append: "/gritpack.lock"), (base append: "/original.lock") ) after: #( "compare src" ) timeout: 10s.
+  run named: "save packages" program: "cp" args: #( "-R", (app append: "/packages"), (base append: "/first-packages") ) after: #( "save lock" ) timeout: 10s.
+  run named: "example source" program: "cp" args: #( "examples/src/Main.ob", (app append: "/src/Main.ob") ) after: #( "save packages" ) timeout: 10s.
+  run named: "build" program: "env" args: #( "-i", "-C", app, envpath, home, gp, cache, compiler, "check", "." ) after: #( "example source" ) timeout: 2min.
+  run named: "identity" program: "sha256sum" args: #( compiler, (app append: "/gritpack.lock") ) after: #( "build" ) timeout: 10s.
+  ret "install".
+].
+
+
+;; Restore the same lock into empty caches and run the example.
+export restore compiler: Text scratch: Text hub: Text ca: Text path: Text -> Text [
+  root := projectPath of: ".".
+  base := scratch append: "/staging".
+  app := base append: "/cold-client".
+  envpath := "PATH=" append: path.
+  home := "HOME=" append: (base append: "/cold-home").
+  gp := "GRITPACK_HOME=" append: (base append: "/cold-gp").
+  cache := "XDG_CACHE_HOME=" append: (base append: "/cold-cache").
+  run named: "fresh cold directories" program: "mkdir" args: #( app, (base append: "/cold-home"), (base append: "/cold-gp"), (base append: "/cold-cache") ) timeout: 10s.
+  run named: "copy consumer" program: "cp" args: #( "-R", (base append: "/client/src"), (base append: "/client/gritpack.toml"), app ) after: #( "fresh cold directories" ) timeout: 10s.
+  run named: "copy lock" program: "cp" args: #( (base append: "/original.lock"), (app append: "/gritpack.lock") ) after: #( "copy consumer" ) timeout: 10s.
+  run named: "restore" program: "env" args: #( "-i", "-C", app, envpath, home, gp, cache, "gritpack", "sync", "--frozen", "--hub", hub, "--ca", ca ) after: #( "copy lock" ) timeout: 2min.
+  run named: "verify" program: "env" args: #( "-i", "-C", app, envpath, home, gp, cache, "gritpack", "verify" ) after: #( "restore" ) timeout: 30s.
+  run named: "lock digest" program: "awk" args: #( "-v", ("capsule=" append: (root append: "/.bosun/jinn.capsule")), "-v", ("output=" append: (base append: "/capsule.sha256")), "-f", "tests/staging-lock.awk", (app append: "/gritpack.lock") ) after: #( "verify" ) timeout: 10s.
+  run named: "capsule" program: "sha256sum" args: #( "-c", (base append: "/capsule.sha256") ) after: #( "lock digest" ) timeout: 10s.
+  run named: "compare README.md" program: "diff" args: #( "-r", "README.md", (app append: "/packages/@oberon/jinn/README.md") ) after: #( "capsule" ) timeout: 10s.
+  run named: "compare LICENSE" program: "diff" args: #( "-r", "LICENSE", (app append: "/packages/@oberon/jinn/LICENSE") ) after: #( "compare README.md" ) timeout: 10s.
+  run named: "compare gritpack.toml" program: "diff" args: #( "-r", "gritpack.toml", (app append: "/packages/@oberon/jinn/gritpack.toml") ) after: #( "compare LICENSE" ) timeout: 10s.
+  run named: "compare src" program: "diff" args: #( "-r", "src", (app append: "/packages/@oberon/jinn/src") ) after: #( "compare gritpack.toml" ) timeout: 10s.
+  run named: "same lock" program: "cmp" args: #( (base append: "/original.lock"), (app append: "/gritpack.lock") ) after: #( "compare src" ) timeout: 10s.
+  run named: "same packages" program: "diff" args: #( "-r", (base append: "/first-packages"), (app append: "/packages") ) after: #( "same lock" ) timeout: 10s.
+  run named: "build" program: "env" args: #( "-i", "-C", app, envpath, home, gp, cache, compiler, "check", "." ) after: #( "same packages" ) timeout: 2min.
+  run named: "identity" program: "sha256sum" args: #( compiler, (app append: "/gritpack.lock") ) after: #( "build" ) timeout: 10s.
+  ret "restore".
+].
+
+export digest upstream: Text scratch: Text -> Text [
+  root := projectPath of: ".".
+  run named: "declaration digest" program: "sh" args: #( "tests/interface-digest.sh", upstream, (root append: "/src/Jinn/Rt.ob"), scratch ) timeout: 2min.
+  ret "digest".
+].
+
+export mount compiler: Text scratch: Text sdk: Text page: Text installed: Text allocator: Text profile: Text -> Text [
+  root := projectPath of: ".".
+  run named: "historical mount and cleanup" program: "sh" args: #( "tests/mount.sh", compiler, scratch, sdk, page, installed, root, allocator, profile ) timeout: 3min.
+  ret "mount".
+].
