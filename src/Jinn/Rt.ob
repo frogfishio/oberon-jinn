@@ -1299,153 +1299,200 @@ BEGIN
   IF ev.h # NIL THEN cEventDelete(ev.h); ev.h := NIL END
 END EventFree;
 
-(* jinn_<type>_of: TRUE iff `ev` is of that type, `out` filled (text copied
-   into STRING). *)
+(* jinn_<type>_of: on TRUE fill `out` (copying text); on FALSE clear it. *)
 PROCEDURE ActivateOf*(ev: Event; VAR out: Activate): BOOLEAN;
-VAR c: CBase; ok: BOOLEAN;
+VAR c: CBase; empty: Activate; ok: BOOLEAN;
 BEGIN
   ok := cActivateOf(ev.h, c);
-  out.target := c.target;
-  out.revision := c.revision
+  IF ok THEN
+    out.target := c.target;
+    out.revision := c.revision
+  ELSE
+    out := empty
+  END
 RETURN ok
 END ActivateOf;
 
 PROCEDURE FocusOf*(ev: Event; VAR out: Focus): BOOLEAN;
-VAR c: CBase; ok: BOOLEAN;
+VAR c: CBase; empty: Focus; ok: BOOLEAN;
 BEGIN
   ok := cFocusOf(ev.h, c);
-  out.target := c.target;
-  out.revision := c.revision
+  IF ok THEN
+    out.target := c.target;
+    out.revision := c.revision
+  ELSE
+    out := empty
+  END
 RETURN ok
 END FocusOf;
 
 PROCEDURE BlurOf*(ev: Event; VAR out: Blur): BOOLEAN;
-VAR c: CBase; ok: BOOLEAN;
+VAR c: CBase; empty: Blur; ok: BOOLEAN;
 BEGIN
   ok := cBlurOf(ev.h, c);
-  out.target := c.target;
-  out.revision := c.revision
+  IF ok THEN
+    out.target := c.target;
+    out.revision := c.revision
+  ELSE
+    out := empty
+  END
 RETURN ok
 END BlurOf;
 
 PROCEDURE CloseOf*(ev: Event; VAR out: Close): BOOLEAN;
-VAR c: CBase; ok: BOOLEAN;
+VAR c: CBase; empty: Close; ok: BOOLEAN;
 BEGIN
   ok := cCloseOf(ev.h, c);
-  out.target := c.target;
-  out.revision := c.revision
+  IF ok THEN
+    out.target := c.target;
+    out.revision := c.revision
+  ELSE
+    out := empty
+  END
 RETURN ok
 END CloseOf;
 
+(* A successful input view borrows the event for InputChecked; a mismatch clears it. *)
 PROCEDURE InputOf*(ev: Event; VAR out: Input): BOOLEAN;
-VAR ok: BOOLEAN;
+VAR c: CText1; empty: Input; ok: BOOLEAN;
 BEGIN
-  ok := cInputOf(ev.h, out.c);
-  out.target := out.c.target;
-  out.revision := out.c.revision;
-  out.value := Str(out.c.s)
+  ok := cInputOf(ev.h, c);
+  IF ok THEN
+    out.c := c; out.target := c.target; out.revision := c.revision;
+    out.value := Str(c.s)
+  ELSE
+    out := empty
+  END
 RETURN ok
 END InputOf;
 
+(* A successful submit view borrows the event for SubmitValue; a mismatch clears it. *)
 PROCEDURE SubmitOf*(ev: Event; VAR out: Submit): BOOLEAN;
-VAR ok: BOOLEAN;
+VAR c: CSubmit; empty: Submit; ok: BOOLEAN;
 BEGIN
-  ok := cSubmitOf(ev.h, out.c);
-  out.target := out.c.target;
-  out.revision := out.c.revision;
-  out.count := out.c.n
+  ok := cSubmitOf(ev.h, c);
+  IF ok THEN
+    out.c := c; out.target := c.target; out.revision := c.revision; out.count := c.n
+  ELSE
+    out := empty
+  END
 RETURN ok
 END SubmitOf;
 
 PROCEDURE KeyOf*(ev: Event; VAR out: Key): BOOLEAN;
-VAR c: CKey; ok: BOOLEAN;
+VAR c: CKey; empty: Key; ok: BOOLEAN;
 BEGIN
   ok := cKeyOf(ev.h, c);
-  out.target := c.target;
-  out.revision := c.revision;
-  out.key := Str(c.key);
-  out.phase := c.phase;
-  out.modifiers := c.modifiers;
-  out.repeat := c.repeat;
-  out.composing := c.composing;
-  out.hasTime := c.hasTime;
-  out.timeMs := c.timeMs
+  IF ok THEN
+    out.target := c.target;
+    out.revision := c.revision;
+    out.key := Str(c.key);
+    out.phase := c.phase;
+    out.modifiers := c.modifiers;
+    out.repeat := c.repeat;
+    out.composing := c.composing;
+    out.hasTime := c.hasTime;
+    out.timeMs := c.timeMs
+  ELSE
+    out := empty
+  END
 RETURN ok
 END KeyOf;
 
 PROCEDURE PointerOf*(ev: Event; VAR out: Pointer): BOOLEAN;
-VAR c: CPointer; ok: BOOLEAN;
+VAR c: CPointer; empty: Pointer; ok: BOOLEAN;
 BEGIN
   ok := cPointerOf(ev.h, c);
-  out.hasGeometrySerial := c.hasGeometrySerial;
-  out.geometrySerial := c.geometrySerial;
-  out.target := c.target;
-  out.revision := c.revision;
-  out.x := c.x;
-  out.y := c.y;
-  out.button := c.button;
-  out.phase := c.phase;
-  out.modifiers := c.modifiers;
-  out.hasTime := c.hasTime;
-  out.timeMs := c.timeMs
+  IF ok THEN
+    out.hasGeometrySerial := c.hasGeometrySerial;
+    out.geometrySerial := c.geometrySerial;
+    out.target := c.target;
+    out.revision := c.revision;
+    out.x := c.x;
+    out.y := c.y;
+    out.button := c.button;
+    out.phase := c.phase;
+    out.modifiers := c.modifiers;
+    out.hasTime := c.hasTime;
+    out.timeMs := c.timeMs
+  ELSE
+    out := empty
+  END
 RETURN ok
 END PointerOf;
 
 PROCEDURE ToggleOf*(ev: Event; VAR out: Toggle): BOOLEAN;
-VAR c: CToggle; ok: BOOLEAN;
+VAR c: CToggle; empty: Toggle; ok: BOOLEAN;
 BEGIN
   ok := cToggleOf(ev.h, c);
-  out.target := c.target;
-  out.revision := c.revision;
-  out.open := c.open
+  IF ok THEN
+    out.target := c.target;
+    out.revision := c.revision;
+    out.open := c.open
+  ELSE
+    out := empty
+  END
 RETURN ok
 END ToggleOf;
 
 PROCEDURE ScrollOf*(ev: Event; VAR out: Scroll): BOOLEAN;
-VAR c: CScroll; ok: BOOLEAN;
+VAR c: CScroll; empty: Scroll; ok: BOOLEAN;
 BEGIN
   ok := cScrollOf(ev.h, c);
-  out.target := c.target;
-  out.revision := c.revision;
-  out.x := c.x;
-  out.y := c.y
+  IF ok THEN
+    out.target := c.target;
+    out.revision := c.revision;
+    out.x := c.x;
+    out.y := c.y
+  ELSE
+    out := empty
+  END
 RETURN ok
 END ScrollOf;
 
 PROCEDURE RangeActionOf*(ev: Event; VAR out: RangeAction): BOOLEAN;
-VAR c: CText1; ok: BOOLEAN;
+VAR c: CText1; empty: RangeAction; ok: BOOLEAN;
 BEGIN
   ok := cRangeActionOf(ev.h, c);
-  out.target := c.target;
-  out.revision := c.revision;
-  out.action := Str(c.s)
+  IF ok THEN
+    out.target := c.target;
+    out.revision := c.revision;
+    out.action := Str(c.s)
+  ELSE
+    out := empty
+  END
 RETURN ok
 END RangeActionOf;
 
 PROCEDURE TextOf*(ev: Event; VAR out: Text): BOOLEAN;
-VAR c: CText2; ok: BOOLEAN;
+VAR c: CText2; empty: Text; ok: BOOLEAN;
 BEGIN
   ok := cTextOf(ev.h, c);
-  out.target := c.target;
-  out.revision := c.revision;
-  out.text := Str(c.text);
-  out.source := Str(c.source)
+  IF ok THEN
+    out.target := c.target;
+    out.revision := c.revision;
+    out.text := Str(c.text);
+    out.source := Str(c.source)
+  ELSE
+    out := empty
+  END
 RETURN ok
 END TextOf;
 
 (* Interface 2: jinn_selection_of. The values stay in the event (borrowed
    by `out`): read them with SelectionValue before the event is freed. *)
 PROCEDURE SelectionOf*(ev: Event; VAR out: Selection): BOOLEAN;
-VAR ok: BOOLEAN;
+VAR c: CSelection; empty: Selection; ok: BOOLEAN;
 BEGIN
-  out.c.target := 0;
-  out.c.revision := 0;
-  out.c.values.items := NIL;
-  out.c.values.len := 0;
-  ok := cSelectionOf(ev.h, out.c);
-  out.target := out.c.target;
-  out.revision := out.c.revision;
-  out.count := out.c.values.len
+  ok := cSelectionOf(ev.h, c);
+  IF ok THEN
+    out.c := c;
+    out.target := c.target;
+    out.revision := c.revision;
+    out.count := c.values.len
+  ELSE
+    out := empty
+  END
 RETURN ok
 END SelectionOf;
 
@@ -1474,19 +1521,22 @@ END SelectionValue;
 
 (* jinn_input_checked. *)
 PROCEDURE InputChecked*(e: Input): BOOLEAN;
-VAR c: CText1;
+VAR c: CText1; checked: BOOLEAN;
 BEGIN
-  c := e.c
-RETURN cInputChecked(c)
+  c := e.c; checked := FALSE;
+  IF c.s # NIL THEN checked := cInputChecked(c) END
+RETURN checked
 END InputChecked;
 
 (* jinn_submit_value: FALSE when no control has that name (C: NULL). *)
 PROCEDURE SubmitValue*(e: Submit; name: STRING; VAR value: STRING): BOOLEAN;
 VAR c: CSubmit; p: C.Pointer;
 BEGIN
-  c := e.c;
-  p := cSubmitValue(c, name);
-  value := Str(p)
+  c := e.c; p := NIL; value := "";
+  IF c.values # NIL THEN
+    p := cSubmitValue(c, name);
+    IF p # NIL THEN value := Str(p) END
+  END
 RETURN p # NIL
 END SubmitValue;
 

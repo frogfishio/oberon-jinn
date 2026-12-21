@@ -6,4 +6,4 @@ encoding = "source/utf8"
 files = ["src/**"]
 
 [dependencies]
-"@oberon/jinn" = "=1.0.0"
+"@oberon/jinn" = "=1.0.1"

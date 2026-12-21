@@ -12,7 +12,7 @@ export PATH="$HOME/.frogfish/gritpack/bin:$PATH"
 gritpack install oberon
 oberon new demo
 cd demo
-gritpack add @oberon/jinn '=1.0.0'
+gritpack add @oberon/jinn '=1.0.1'
 ```
 
 For a locally staged registry, configure its hub and CA as directed by the registry operator. The commands above do not establish that a public release exists. To check the interface marker, put this in `src/Main.ob`:
@@ -32,11 +32,15 @@ Run `oberon check .`. Real generated applications also need generated modules, h
 
 ## Compatibility
 
-This package is version 1.0.0 and carries Interface3 source SHA-256 `dd888ae7623cfaef94a3b01b993d4a2a862ea08169a23911f64ec07cce7ad33c`. Interface1 and Interface2 remain exported, with their earlier declarations retained. The generated Oberon from Jinn SDK 1.0.0 targets `Rt.Interface3`; alpha.3-generated code targets `Rt.Interface1`. Interface3 is required for the former. A marker or normalized declaration digest only checks the declared interface, not native ABI or runtime behavior.
+This package is version 1.0.1 and carries Interface3 source SHA-256 `8b0fcc099f324a65fab57fa2b2a1b158eb6cb21924cb4496a6fe56ca3e943e8a`. Interface1 and Interface2 remain exported, with their earlier declarations retained. The generated Oberon from Jinn SDK 1.0.0 targets `Rt.Interface3`; alpha.3-generated code targets `Rt.Interface1`. Interface3 is required for the former. A marker or normalized declaration digest only checks the declared interface, not native ABI or runtime behavior.
 
 The native integration target is Jinn SDK 1.0.0 on Linux x86-64, with renderer C ABI 44 and runtime ABI 3. Obtain and link the separately licensed SDK. Its native ABI and the Oberon interface markers are distinct contracts. The existing SDK pin and ABI probes identify the external SDK used by these checks; run them with the actual SDK before relying on compatibility.
 
 Generated code targeting Interface3 has result-bearing construction and mutation procedures. Hosts must check `S.Init`, `Replace{R}` and the results of `Assign{R}`, `{R}ListAssign`, `{R}ListCopy`, list/record setters, and `S.Emit<N>`; handler signatures and `Dispatch` / `DispatchEvent` signatures remain unchanged. Consult the generated module for exact signatures. `Rt.AssignSame` means no change, `Rt.AssignChanged` means an assignment committed, and `Rt.AssignFailed` means it failed. A dispatch root's fault can be inspected with `S.Fault`: a latched root refuses subsequent dispatch until the host calls `S.ClearFault`, after which it may retry. `DispatchIn` routes without latching and `PushEmit` is exported.
+
+## Event views
+
+The typed event `*Of` procedures return TRUE only when the event has the requested type. On FALSE they clear every public and private field of the corresponding view; `InputChecked` then returns FALSE, `SubmitValue` returns FALSE with an empty output string, and `SelectionValue` returns FALSE with an empty output string. After a successful `InputOf`, `InputChecked` uses a native value borrowed from the event; `Input.value` itself is copied into an Oberon string. After a successful `SubmitOf`, `SubmitValue` uses borrowed controls, and after a successful `SelectionOf`, `SelectionValue` uses borrowed selection values. Keep the originating event alive and unchanged while calling these three accessors, and do not call them on those successful views after the event is freed. The other typed views expose copied scalar and string values.
 
 ## Failure and ownership limits
 

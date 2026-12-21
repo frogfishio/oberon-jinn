@@ -33,6 +33,113 @@ BEGIN
   ASSERT(Rt.ListLen(list) = 0); Rt.ListFree(list)
 END Legacy;
 
+(* A failed input view clears both its public fields and native borrowed view. *)
+PROCEDURE InputMismatch;
+VAR source, other: Rt.Event; input: Rt.Input;
+    sourceJson: ARRAY 55 OF BYTE; otherJson: ARRAY 43 OF BYTE;
+BEGIN
+  Ascii("{\"revision\":3,\"target\":7,\"type\":\"input\",\"value\":\"true\"}", sourceJson);
+  Ascii("{\"revision\":5,\"target\":9,\"type\":\"activate\"}", otherJson);
+  ASSERT(Rt.TryEventParse(source, BYTES(sourceJson)) = Rt.StatusOk);
+  ASSERT(Rt.TryEventParse(other, BYTES(otherJson)) = Rt.StatusOk);
+  ASSERT(~Rt.InputOf(other, input));
+  ASSERT(input.target = 0); ASSERT(input.revision = 0); ASSERT(input.value = "");
+  ASSERT(Rt.InputOf(source, input));
+  ASSERT((input.target = 7) & (input.revision = 3) & (input.value = "true"));
+  ASSERT(Rt.InputChecked(input));
+  ASSERT(~Rt.InputOf(other, input));
+  ASSERT((input.target = 0) & (input.revision = 0) & (input.value = ""));
+  ASSERT(~Rt.InputChecked(input));
+  ASSERT(Rt.InputOf(source, input)); ASSERT(Rt.InputChecked(input));
+  Rt.EventFree(source);
+  ASSERT(~Rt.InputOf(other, input));
+  ASSERT(input.value = ""); ASSERT((input.target = 0) & (input.revision = 0));
+  ASSERT(~Rt.InputChecked(input));
+  Rt.EventFree(other)
+END InputMismatch;
+
+(* A failed submit view clears fields and the borrowed named-control list. *)
+PROCEDURE SubmitMismatch;
+VAR source, other: Rt.Event; submit: Rt.Submit; value: STRING;
+    sourceJson: ARRAY 70 OF BYTE; otherJson: ARRAY 43 OF BYTE;
+BEGIN
+  Ascii("{\"revision\":4,\"target\":8,\"type\":\"submit\",\"values\":[[\"title\",\"value\"]]}", sourceJson);
+  Ascii("{\"revision\":5,\"target\":9,\"type\":\"activate\"}", otherJson);
+  ASSERT(Rt.TryEventParse(source, BYTES(sourceJson)) = Rt.StatusOk);
+  ASSERT(Rt.TryEventParse(other, BYTES(otherJson)) = Rt.StatusOk);
+  ASSERT(~Rt.SubmitOf(other, submit));
+  ASSERT(submit.target = 0); ASSERT(submit.revision = 0); ASSERT(submit.count = 0);
+  value := "sentinel"; ASSERT(~Rt.SubmitValue(submit, "title", value)); ASSERT(value = "");
+  ASSERT(Rt.SubmitOf(source, submit));
+  ASSERT((submit.target = 8) & (submit.revision = 4) & (submit.count = 1));
+  ASSERT(Rt.SubmitValue(submit, "title", value) & (value = "value"));
+  ASSERT(~Rt.SubmitOf(other, submit));
+  ASSERT((submit.target = 0) & (submit.revision = 0) & (submit.count = 0));
+  value := "sentinel"; ASSERT(~Rt.SubmitValue(submit, "title", value)); ASSERT(value = "");
+  ASSERT(Rt.SubmitOf(source, submit));
+  ASSERT(Rt.SubmitValue(submit, "title", value) & (value = "value"));
+  Rt.EventFree(source);
+  ASSERT(~Rt.SubmitOf(other, submit));
+  ASSERT(submit.count = 0); ASSERT((submit.target = 0) & (submit.revision = 0));
+  value := "sentinel"; ASSERT(~Rt.SubmitValue(submit, "title", value)); ASSERT(value = "");
+  Rt.EventFree(other)
+END SubmitMismatch;
+
+(* A mismatched view clears every exposed field; selection also drops its borrow. *)
+PROCEDURE OtherViewsMismatch;
+VAR active, inputEvent, selectionEvent: Rt.Event;
+    activate: Rt.Activate; focus: Rt.Focus; blur: Rt.Blur; close: Rt.Close;
+    key: Rt.Key; pointer: Rt.Pointer; toggle: Rt.Toggle; scroll: Rt.Scroll;
+    range: Rt.RangeAction; text: Rt.Text; selection: Rt.Selection; value: STRING;
+    activeJson: ARRAY 43 OF BYTE; inputJson: ARRAY 55 OF BYTE; selectionJson: ARRAY 63 OF BYTE;
+BEGIN
+  Ascii("{\"revision\":5,\"target\":9,\"type\":\"activate\"}", activeJson);
+  Ascii("{\"revision\":3,\"target\":7,\"type\":\"input\",\"value\":\"true\"}", inputJson);
+  Ascii("{\"revision\":3,\"target\":7,\"type\":\"selection\",\"values\":[\"first\"]}", selectionJson);
+  ASSERT(Rt.TryEventParse(active, BYTES(activeJson)) = Rt.StatusOk);
+  ASSERT(Rt.TryEventParse(inputEvent, BYTES(inputJson)) = Rt.StatusOk);
+  ASSERT(Rt.TryEventParse(selectionEvent, BYTES(selectionJson)) = Rt.StatusOk);
+  activate.target := 10; activate.revision := 11;
+  ASSERT(~Rt.ActivateOf(inputEvent, activate)); ASSERT((activate.target = 0) & (activate.revision = 0));
+  focus.target := 10; focus.revision := 11;
+  ASSERT(~Rt.FocusOf(active, focus)); ASSERT((focus.target = 0) & (focus.revision = 0));
+  blur.target := 10; blur.revision := 11;
+  ASSERT(~Rt.BlurOf(active, blur)); ASSERT((blur.target = 0) & (blur.revision = 0));
+  close.target := 10; close.revision := 11;
+  ASSERT(~Rt.CloseOf(active, close)); ASSERT((close.target = 0) & (close.revision = 0));
+  key.target := 10; key.revision := 11; key.key := "seed"; key.phase := 2;
+  key.modifiers.shift := TRUE; key.modifiers.ctrl := TRUE; key.modifiers.alt := TRUE; key.modifiers.meta := TRUE;
+  key.repeat := TRUE; key.composing := TRUE; key.hasTime := TRUE; key.timeMs := 2.0;
+  ASSERT(~Rt.KeyOf(active, key));
+  ASSERT((key.target = 0) & (key.revision = 0) & (key.key = "") & (key.phase = 0));
+  ASSERT(~key.modifiers.shift & ~key.modifiers.ctrl & ~key.modifiers.alt & ~key.modifiers.meta);
+  ASSERT(~key.repeat & ~key.composing & ~key.hasTime & (key.timeMs = 0.0));
+  pointer.target := 10; pointer.revision := 11; pointer.hasGeometrySerial := TRUE; pointer.geometrySerial := 12;
+  pointer.x := 1.0; pointer.y := 2.0; pointer.button := 3; pointer.phase := 2;
+  pointer.modifiers.shift := TRUE; pointer.modifiers.ctrl := TRUE; pointer.modifiers.alt := TRUE; pointer.modifiers.meta := TRUE;
+  pointer.hasTime := TRUE; pointer.timeMs := 2.0;
+  ASSERT(~Rt.PointerOf(active, pointer));
+  ASSERT((pointer.target = 0) & (pointer.revision = 0) & ~pointer.hasGeometrySerial & (pointer.geometrySerial = 0));
+  ASSERT((pointer.x = 0.0) & (pointer.y = 0.0) & (pointer.button = 0) & (pointer.phase = 0));
+  ASSERT(~pointer.modifiers.shift & ~pointer.modifiers.ctrl & ~pointer.modifiers.alt & ~pointer.modifiers.meta);
+  ASSERT(~pointer.hasTime & (pointer.timeMs = 0.0));
+  toggle.target := 10; toggle.revision := 11; toggle.open := TRUE;
+  ASSERT(~Rt.ToggleOf(active, toggle)); ASSERT((toggle.target = 0) & (toggle.revision = 0) & ~toggle.open);
+  scroll.target := 10; scroll.revision := 11; scroll.x := 1.0; scroll.y := 2.0;
+  ASSERT(~Rt.ScrollOf(active, scroll)); ASSERT((scroll.target = 0) & (scroll.revision = 0) & (scroll.x = 0.0) & (scroll.y = 0.0));
+  range.target := 10; range.revision := 11; range.action := "seed";
+  ASSERT(~Rt.RangeActionOf(active, range)); ASSERT((range.target = 0) & (range.revision = 0) & (range.action = ""));
+  text.target := 10; text.revision := 11; text.text := "seed"; text.source := "seed";
+  ASSERT(~Rt.TextOf(active, text)); ASSERT((text.target = 0) & (text.revision = 0) & (text.text = "") & (text.source = ""));
+  ASSERT(Rt.SelectionOf(selectionEvent, selection));
+  ASSERT((selection.target = 7) & (selection.revision = 3) & (selection.count = 1));
+  ASSERT(Rt.SelectionValue(selection, 0, value) & (value = "first"));
+  ASSERT(~Rt.SelectionOf(active, selection));
+  ASSERT((selection.target = 0) & (selection.revision = 0) & (selection.count = 0));
+  value := "seed"; ASSERT(~Rt.SelectionValue(selection, 0, value)); ASSERT(value = "");
+  Rt.EventFree(selectionEvent); Rt.EventFree(inputEvent); Rt.EventFree(active)
+END OtherViewsMismatch;
+
 PROCEDURE main(): INTEGER;
 VAR a, b: Rt.List; item, out: Rt.Item; i: INTEGER;
   ev: Rt.Event; data: ARRAY 43 OF BYTE; bad: ARRAY 1 OF BYTE;
@@ -47,7 +154,7 @@ BEGIN
   Rt.EventFree(ev);
   ASSERT(Rt.TryEventParse(ev, BYTES(data)) = Rt.StatusOk); Rt.EventFree(ev);
   ASSERT(Rt.Interface1 & Rt.Interface2 & Rt.Interface3);
-  Legacy;
+  Legacy; InputMismatch; SubmitMismatch; OtherViewsMismatch;
   ASSERT(Rt.ListReserveStatus(a, 0) = Rt.StatusInvalidArgument);
   ASSERT(Rt.AssignSame = 0); ASSERT(Rt.AssignChanged = 1); ASSERT(Rt.AssignFailed = -1);
   ASSERT(~Rt.ListReserve(a, 0)); ASSERT(Rt.TryListInit(a));

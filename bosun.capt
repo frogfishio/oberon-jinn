@@ -109,7 +109,7 @@ export install compiler: Text scratch: Text hub: Text ca: Text path: Text -> Tex
   run named: "fresh" program: "mkdir" args: #( base ) timeout: 10s.
   run named: "directories" program: "mkdir" args: #( app, (app append: "/src"), (base append: "/first-home"), (base append: "/first-gp"), (base append: "/first-cache") ) after: #( "fresh" ) timeout: 10s.
   run named: "manifest" program: "cp" args: #( "examples/gritpack.toml", (app append: "/gritpack.toml") ) after: #( "directories" ) timeout: 10s.
-  run named: "install" program: "env" args: #( "-i", "-C", app, envpath, home, gp, cache, "gritpack", "add", "@oberon/jinn", "=1.0.0", "--hub", hub, "--ca", ca ) after: #( "manifest" ) timeout: 2min.
+  run named: "install" program: "env" args: #( "-i", "-C", app, envpath, home, gp, cache, "gritpack", "add", "@oberon/jinn", "=1.0.1", "--hub", hub, "--ca", ca ) after: #( "manifest" ) timeout: 2min.
   run named: "verify" program: "env" args: #( "-i", "-C", app, envpath, home, gp, cache, "gritpack", "verify" ) after: #( "install" ) timeout: 30s.
   run named: "lock digest" program: "awk" args: #( "-v", ("capsule=" append: (root append: "/.bosun/jinn.capsule")), "-v", ("output=" append: (base append: "/capsule.sha256")), "-f", "tests/staging-lock.awk", (app append: "/gritpack.lock") ) after: #( "verify" ) timeout: 10s.
   run named: "capsule" program: "sha256sum" args: #( "-c", (base append: "/capsule.sha256") ) after: #( "lock digest" ) timeout: 10s.
