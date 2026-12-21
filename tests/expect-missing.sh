@@ -4,4 +4,4 @@ set -u
 code=$?
 cat "$3"
 [ "$code" -eq 1 ] || exit 1
-grep -F 'Rt.Interface2 is private or unknown' "$3" >/dev/null || exit 1
+grep -F 'Rt.Interface4 is private or unknown' "$3" >/dev/null || exit 1

@@ -5,10 +5,26 @@ compiler=$1 page=$2 package=$3 scratch=$4 installed=$5
 case "$compiler:$page:$package:$scratch:$installed" in /*:/*:/*:/*:/*) ;; *) echo 'absolute paths required' >&2; exit 2;; esac
 [ -f "$page/src/main.ob" ] && [ -d "$page/src/gen" ] || { echo 'missing generated page' >&2; exit 1; }
 [ -f "$page/src/Jinn.Rt.ob" ] || { echo 'expected original runtime absent' >&2; exit 1; }
-cmp "$page/src/Jinn.Rt.ob" "$package/src/Jinn/Rt.ob"
+runtime_hash=$(sha256sum "$page/src/Jinn.Rt.ob"); runtime_hash=${runtime_hash%% *}
+case "$runtime_hash" in
+  aff67823448165354bd1dd4a2575a7940064018150e050e533d38a3431e0d16b) interface=1 ;;
+  dd888ae7623cfaef94a3b01b993d4a2a862ea08169a23911f64ec07cce7ad33c) interface=3 ;;
+  *) echo 'unrecognized generated page runtime identity' >&2; exit 1 ;;
+esac
 cmp "$installed/packages/@oberon/jinn/src/Jinn/Rt.ob" "$package/src/Jinn/Rt.ob"
 (cd "$installed" && gritpack verify)
-grep -R -F 'Rt.Interface1' "$page/src/gen" >/dev/null || { echo 'generated Interface1 marker absent' >&2; exit 1; }
+if [ "$interface" = 3 ]; then
+  count=0
+  for module in "$page"/src/gen/*.ob; do
+    [ -f "$module" ] || continue
+    grep -F 'rtInterface = Rt.Interface3;' "$module" >/dev/null || { echo "Interface3 marker absent: $module" >&2; exit 1; }
+    grep -F '3bf2060c96192f47e9b5a0c1df4d119f3aed2a57914508588e3cda8e504f3c63' "$module" >/dev/null || { echo "Interface3 digest absent: $module" >&2; exit 1; }
+    count=$((count + 1))
+  done
+  [ "$count" -gt 0 ] || { echo 'no generated modules' >&2; exit 1; }
+else
+  grep -R -F 'Rt.Interface1' "$page/src/gen" >/dev/null || { echo 'generated Interface1 marker absent' >&2; exit 1; }
+fi
 [ ! -e "$scratch/app" ] && [ ! -L "$scratch/app" ] || { echo "scratch/app already exists" >&2; exit 1; }
 cp -R "$installed" "$scratch/app"
 rm -rf "$scratch/app/src"

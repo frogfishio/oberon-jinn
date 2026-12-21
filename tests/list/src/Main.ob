@@ -1,18 +1,73 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
 MODULE Main;
 IMPORT Rt := Jinn.Rt;
-PROCEDURE main(): INTEGER;
-VAR list: Rt.List; item, out: Rt.Item; i: INTEGER;
+PROCEDURE Ascii(text: STRING; VAR dst: ARRAY OF BYTE);
+VAR i: INTEGER;
 BEGIN
+  ASSERT(LEN(text) = LEN(dst));
+  FOR i := 0 TO LEN(text) - 1 DO dst[i] := ORD(text[i]) END
+END Ascii;
+PROCEDURE Legacy;
+VAR list: Rt.List; item, out: Rt.Item; i: INTEGER;
+  ids: Rt.Ids; scratch: Rt.Scratch; mark: Rt.Mark; flush: Rt.Flush;
+BEGIN
+  Rt.IdsInit(ids, 1); Rt.IdsFree(ids);
+  Rt.ScratchInit(scratch); Rt.ScratchMark(scratch, mark);
+  Rt.ScratchRelease(scratch, mark); Rt.ScratchFree(scratch);
+  Rt.FlushInit(flush); Rt.FlushBegin(flush); Rt.FlushFree(flush);
   Rt.ListInit(list); ASSERT(Rt.ListLen(list) = 0);
   FOR i := 0 TO 64 DO
     NEW(item); ASSERT(item # NIL); ASSERT(Rt.ListInsert(list, i, item))
   END;
   ASSERT(Rt.ListLen(list) = 65); ASSERT(Rt.ListAt(list, 64) # NIL);
+  item := Rt.ListAt(list, 0);
+  ASSERT(~Rt.ListInsert(list, -1, item));
+  ASSERT(~Rt.ListInsert(list, 66, item));
+  ASSERT(Rt.ListLen(list) = 65); ASSERT(Rt.ListAt(list, 0) = item);
   ASSERT(Rt.ListMark(list, 64) = Rt.AllFields);
   Rt.ListClean(list); ASSERT(Rt.ListMark(list, 64) = {});
   item := Rt.ListTouch(list, 64, {0, 63}); ASSERT(item # NIL);
   ASSERT(Rt.ListMark(list, 64) = {0, 63});
   FOR i := 64 TO 0 BY -1 DO ASSERT(Rt.ListRemove(list, i, out)); FREE(out) END;
   ASSERT(Rt.ListLen(list) = 0); Rt.ListFree(list)
+END Legacy;
+
+PROCEDURE main(): INTEGER;
+VAR a, b: Rt.List; item, out: Rt.Item; i: INTEGER;
+  ev: Rt.Event; data: ARRAY 43 OF BYTE; bad: ARRAY 1 OF BYTE;
+  ids: Rt.Ids; scratch: Rt.Scratch; flush: Rt.Flush; rows: Rt.Rows;
+BEGIN
+  Ascii("{\"revision\":3,\"target\":7,\"type\":\"activate\"}", data);
+  bad[0] := ORD("{");
+  ASSERT(Rt.TryEventParse(ev, BYTES(data)) = Rt.StatusOk);
+  ASSERT(Rt.TryEventParse(ev, BYTES(data)) = Rt.StatusInvalidArgument);
+  Rt.EventFree(ev); Rt.EventFree(ev);
+  ASSERT(Rt.TryEventParse(ev, BYTES(bad)) # Rt.StatusOk);
+  Rt.EventFree(ev);
+  ASSERT(Rt.TryEventParse(ev, BYTES(data)) = Rt.StatusOk); Rt.EventFree(ev);
+  ASSERT(Rt.Interface1 & Rt.Interface2 & Rt.Interface3);
+  Legacy;
+  ASSERT(Rt.ListReserveStatus(a, 0) = Rt.StatusInvalidArgument);
+  ASSERT(Rt.AssignSame = 0); ASSERT(Rt.AssignChanged = 1); ASSERT(Rt.AssignFailed = -1);
+  ASSERT(~Rt.ListReserve(a, 0)); ASSERT(Rt.TryListInit(a));
+  ASSERT(Rt.ListReserveStatus(a, -1) = Rt.StatusInvalidArgument);
+  ASSERT(Rt.ListReserveStatus(a, 9223372036854775807) = Rt.StatusInvalidArgument);
+  ASSERT(Rt.ListReserveStatus(a, 262145) = Rt.StatusInvalidArgument);
+  ASSERT(Rt.ListReserveStatus(a, 0) = Rt.StatusOk);
+  ASSERT(~Rt.TryListInit(a)); ASSERT(~Rt.ListReserve(a, -1));
+  ASSERT(Rt.ListReserve(a, 0)); ASSERT(Rt.ListReserve(a, 65));
+  FOR i := 0 TO 64 DO NEW(item); ASSERT(item # NIL); ASSERT(Rt.ListInsert(a, i, item)) END;
+  item := Rt.ListAt(a, 0); ASSERT(Rt.ListLen(a) = 65);
+  ASSERT(Rt.ListReserveStatus(a, 9223372036854775807) = Rt.StatusInvalidArgument);
+  ASSERT(Rt.ListLen(a) = 65); ASSERT(Rt.ListAt(a, 0) = item);
+  ASSERT(Rt.TryListInit(b)); Rt.ListExchange(a, b);
+  ASSERT(Rt.ListLen(a) = 0); ASSERT(Rt.ListLen(b) = 65); ASSERT(Rt.ListAt(b, 0) = item);
+  FOR i := 64 TO 0 BY -1 DO ASSERT(Rt.ListRemove(b, i, out)); FREE(out) END;
+  Rt.ListFree(a); Rt.ListFree(a); Rt.ListFree(b); Rt.ListFree(b);
+  ASSERT(Rt.TryIdsInit(ids, 1)); ASSERT(~Rt.TryIdsInit(ids, 2)); Rt.IdsFree(ids); Rt.IdsFree(ids);
+  ASSERT(Rt.TryScratchInit(scratch)); ASSERT(~Rt.TryScratchInit(scratch)); Rt.ScratchFree(scratch); Rt.ScratchFree(scratch);
+  ASSERT(Rt.TryFlushInit(flush)); ASSERT(~Rt.TryFlushInit(flush)); Rt.FlushFree(flush); Rt.FlushFree(flush);
+  ASSERT(Rt.TryRowsInit(rows, FALSE)); ASSERT(~Rt.TryRowsInit(rows, FALSE)); Rt.RowsFree(rows); Rt.RowsFree(rows)
 RETURN 0 END main;
 END Main.

@@ -1,0 +1,25 @@
+MODULE Main;
+IMPORT Rt := Jinn.Rt;
+PROCEDURE main(): INTEGER;
+VAR rows: Rt.Rows; row: Rt.Row; key: Rt.RowKey; i, dup, slot: INTEGER;
+BEGIN
+  Rt.RowsInit(rows, FALSE);
+  Rt.RowsBegin(rows); ASSERT(Rt.RowsPushInt(rows, 77) = Rt.RowsOk);
+  ASSERT(Rt.RowsCommit(rows, dup) = Rt.RowsOk);
+  slot := Rt.RowsTake(rows, 0, row); ASSERT(slot = Rt.SlotNew);
+  Rt.RowsPut(rows, 0, NIL); Rt.RowsFinish(rows);
+  ASSERT(Rt.RowsLen(rows) = 1); Rt.RowsKey(rows, 0, key); ASSERT(key.i = 77);
+  Rt.RowsBegin(rows);
+  FOR i := 0 TO 64 DO ASSERT(Rt.RowsPushInt(rows, i) = Rt.RowsOk) END;
+  ASSERT(Rt.RowsCommit(rows, dup) = Rt.RowsOom);
+  ASSERT(Rt.RowsLen(rows) = 1); Rt.RowsKey(rows, 0, key); ASSERT(key.i = 77);
+  ASSERT(Rt.RowsCommit(rows, dup) = Rt.RowsOk);
+  WHILE Rt.RowsPopRemoved(rows, row) DO END;
+  FOR i := 0 TO 64 DO
+    slot := Rt.RowsTake(rows, i, row); ASSERT(slot = Rt.SlotNew);
+    Rt.RowsPut(rows, i, NIL)
+  END;
+  Rt.RowsFinish(rows); ASSERT(Rt.RowsLen(rows) = 65);
+  Rt.RowsFree(rows)
+RETURN 0 END main;
+END Main.

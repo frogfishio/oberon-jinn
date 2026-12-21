@@ -1,0 +1,24 @@
+MODULE Main;
+IMPORT Rt := Jinn.Rt;
+PROCEDURE main(): INTEGER;
+VAR list: Rt.List; item, out, first: Rt.Item; i, failures: INTEGER;
+BEGIN
+  Rt.ListInit(list); failures := 0; first := NIL;
+  FOR i := 0 TO 64 DO
+    NEW(item); ASSERT(item # NIL);
+    IF ~Rt.ListInsert(list, i, item) THEN
+      INC(failures);
+      ASSERT(Rt.ListLen(list) = i);
+      IF i > 0 THEN ASSERT(Rt.ListAt(list, 0) = first) END;
+      ASSERT(Rt.ListInsert(list, i, item))
+    END;
+    IF i = 0 THEN first := item END;
+    ASSERT(Rt.ListLen(list) = i + 1)
+  END;
+  ASSERT(failures = 1);
+  FOR i := 64 TO 0 BY -1 DO
+    ASSERT(Rt.ListRemove(list, i, out)); FREE(out)
+  END;
+  Rt.ListFree(list)
+RETURN 0 END main;
+END Main.

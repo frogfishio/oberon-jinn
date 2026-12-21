@@ -15,4 +15,13 @@ fn main() {
 RUST
 rustc --edition=2021 "$scratch/normalize.rs" -o "$scratch/normalize"
 "$scratch/normalize" "$runtime" > "$scratch/interface.txt"
-printf '%s  %s\n' d48f49926754d42b70fd17544e24bf9d579dc0b312de4843f47236d58517efa4 "$scratch/interface.txt" | sha256sum -c -
+printf '%s  %s\n' 3bf2060c96192f47e9b5a0c1df4d119f3aed2a57914508588e3cda8e504f3c63 "$scratch/interface.txt" | sha256sum -c -
+# Verify each earlier declaration set independently, then ensure it is still
+# present verbatim in the current normalized declarations.
+fixtures=$(CDPATH= cd -- "$(dirname -- "$0")/interface/normalized" && pwd)
+printf '%s  %s\n' d48f49926754d42b70fd17544e24bf9d579dc0b312de4843f47236d58517efa4 "$fixtures/interface1.txt" | sha256sum -c -
+printf '%s  %s\n' cbdef01b9a9962d6f536bf3ab218eb1d12bcbb9b0cdad39ba5490cdfb865aa36 "$fixtures/interface2.txt" | sha256sum -c -
+grep -F -x -f "$fixtures/interface1.txt" "$scratch/interface.txt" > "$scratch/interface1.txt"
+grep -F -x -f "$fixtures/interface2.txt" "$scratch/interface.txt" > "$scratch/interface2.txt"
+printf '%s  %s\n' d48f49926754d42b70fd17544e24bf9d579dc0b312de4843f47236d58517efa4 "$scratch/interface1.txt" | sha256sum -c -
+printf '%s  %s\n' cbdef01b9a9962d6f536bf3ab218eb1d12bcbb9b0cdad39ba5490cdfb865aa36 "$scratch/interface2.txt" | sha256sum -c -

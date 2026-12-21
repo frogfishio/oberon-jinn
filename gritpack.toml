@@ -1,9 +1,10 @@
 [package]
 name = "@oberon/jinn"
-version = "0.1.0"
+version = "1.0.0"
 dialect = "oberon/07z"
 encoding = "source/utf8"
-description = "Jinn generated-code runtime interface for Oberon."
+description = "Jinn Interface3 generated-code runtime for Oberon."
+keywords = ["oberon", "jinn", "runtime"]
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]

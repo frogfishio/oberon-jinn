@@ -46,6 +46,14 @@ CONST
      CONST rtInterface = Rt.Interface1. A version this module does not
      export fails generated code at compile time. *)
   Interface1* = TRUE;
+  (* Interface 2 adds the selection view (Selection, SelectionOf,
+     SelectionValue); interface 1 is unchanged. Modules that read a
+     selection's values declare CONST rtInterface = Rt.Interface2. *)
+  Interface2* = TRUE;
+  Interface3* = TRUE;
+  AssignSame* = 0;
+  AssignChanged* = 1;
+  AssignFailed* = -1;
   (* JinnStatus (jinn.h) and the runtime's own statuses (jinn_rt.h). *)
   StatusOk* = 0;
   StatusInvalidArgument* = 1;
@@ -171,6 +179,15 @@ TYPE
   CToggle = RECORD target, revision: INTEGER; open: BOOLEAN END;
   CScroll = RECORD target, revision: INTEGER; x, y: C.Float END;
   CText2 = RECORD target, revision: INTEGER; text, source: C.Pointer END;
+  (* jinn_list (C layout): the selection's borrowed `const char *` items. *)
+  CList = RECORD
+    items, marks: C.Pointer;
+    len, cap, size: INTEGER;
+    changed: BOOLEAN
+  END;
+  CSelection = RECORD target, revision: INTEGER; values: CList END;
+  (* A `const char *` slot (jinn_copy_str's destination). *)
+  CStr = RECORD s: C.Pointer END;
 
   (* The typed views generated code reads (jinn_<type>_of). *)
   Activate* = RECORD target*, revision*: INTEGER END;
@@ -201,6 +218,9 @@ TYPE
   Scroll* = RECORD target*, revision*: INTEGER; x*, y*: REAL END;
   RangeAction* = RECORD target*, revision*: INTEGER; action*: STRING END;
   Text* = RECORD target*, revision*: INTEGER; text*, source*: STRING END;
+  (* Interface 2: a `selection` event; `count` values, read with
+     SelectionValue while the event lives. *)
+  Selection* = RECORD target*, revision*, count*: INTEGER; c: CSelection END;
 
 (* ---- libjinn (jinn_rt.h, jinn.h) ---- *)
 
@@ -312,6 +332,11 @@ EXTERN "C" PROCEDURE cInputChecked(VAR e: CText1): BOOLEAN ["jinn_input_checked"
 EXTERN "C" PROCEDURE cSubmitValue(VAR e: CSubmit; name: CSTRING): C.Pointer ["jinn_submit_value"];
 EXTERN "C" PROCEDURE cKeyPhaseName(phase: UINT32): C.Pointer ["jinn_key_phase_name"];
 EXTERN "C" PROCEDURE cPointerPhaseName(phase: UINT32): C.Pointer ["jinn_pointer_phase_name"];
+(* Interface 2. *)
+EXTERN "C" PROCEDURE cSelectionOf(ev: C.Pointer; VAR out: CSelection): BOOLEAN ["jinn_selection_of"];
+EXTERN "C" PROCEDURE cListAt(VAR l: CList; i: INTEGER): C.Pointer ["jinn_list_at"];
+EXTERN "C" PROCEDURE cCopyStr(VAR dst: CStr; src: C.Pointer): BOOLEAN ["jinn_copy_str"];
+EXTERN "C" PROCEDURE cStrFree(s: C.Pointer) ["jinn_str_free"];
 
 (* C text (NIL: empty) as a STRING. *)
 PROCEDURE Str(p: C.Pointer): STRING;
@@ -334,20 +359,23 @@ END VecNew;
 PROCEDURE VecReserve(v: Vec; n: INTEGER): BOOLEAN;
 VAR k: INTEGER; ok: BOOLEAN;
 BEGIN
-  ok := n <= Chunk * MaxBlocks;
+  ok := (v # NIL) & (n >= 0) & (n <= Chunk * MaxBlocks);
   IF ok & (n > 0) THEN
     IF v.small = NIL THEN
-      NEW(v.small)
+      NEW(v.small);
+      ok := v.small # NIL
     END;
-    IF (n > Chunk) & (v.dir = NIL) THEN
+    IF ok & (n > Chunk) & (v.dir = NIL) THEN
       NEW(v.dir);
-      v.dir.b[0] := v.small
+      ok := v.dir # NIL;
+      IF ok THEN v.dir.b[0] := v.small END
     END;
-    IF v.dir # NIL THEN
+    IF ok & (v.dir # NIL) THEN
       k := 0;
-      WHILE k <= (n - 1) DIV Chunk DO
+      WHILE ok & (k <= (n - 1) DIV Chunk) DO
         IF v.dir.b[k] = NIL THEN
-          NEW(v.dir.b[k])
+          NEW(v.dir.b[k]);
+          ok := v.dir.b[k] # NIL
         END;
         INC(k)
       END
@@ -398,31 +426,30 @@ BEGIN
   b.marks[i MOD Chunk] := m
 END VecPut;
 
-(* Grow to n positions (new ones NIL), or forget those from n on. *)
-PROCEDURE VecSetLen(v: Vec; n: INTEGER): BOOLEAN;
-VAR ok: BOOLEAN; i: INTEGER;
+(* Change length after reserving n positions, or shrink without allocation. *)
+PROCEDURE VecSetLen(v: Vec; n: INTEGER);
+VAR i: INTEGER;
 BEGIN
-  ok := VecReserve(v, n);
-  IF ok THEN
-    i := v.len;
-    WHILE i < n DO
-      VecPut(v, i, NIL, {});
-      INC(i)
-    END;
-    i := n;
-    WHILE i < v.len DO
-      VecPut(v, i, NIL, {});
-      INC(i)
-    END;
-    v.len := n
-  END
-RETURN ok
+  i := v.len;
+  WHILE i < n DO
+    VecPut(v, i, NIL, {});
+    INC(i)
+  END;
+  i := n;
+  WHILE i < v.len DO
+    VecPut(v, i, NIL, {});
+    INC(i)
+  END;
+  v.len := n
 END VecSetLen;
 
 PROCEDURE VecInsert(v: Vec; i: INTEGER; x: Item; m: SET): BOOLEAN;
 VAR ok: BOOLEAN; k: INTEGER;
 BEGIN
-  ok := (i >= 0) & (i <= v.len) & VecReserve(v, v.len + 1);
+  ok := FALSE;
+  IF v # NIL THEN
+    ok := (i >= 0) & (i <= v.len) & VecReserve(v, v.len + 1)
+  END;
   IF ok THEN
     k := v.len;
     WHILE k > i DO
@@ -479,11 +506,30 @@ END InvalidArgument;
 (* ---- ids ---- *)
 
 (* jinn_ids_new: ids from `first`. *)
+(* Requires an empty owner. Refusal leaves it empty; a live owner is unchanged. *)
+PROCEDURE TryIdsInit*(VAR ids: Ids; first: INTEGER): BOOLEAN;
+VAR ok: BOOLEAN;
+BEGIN
+  ok := FALSE;
+  IF ids = NIL THEN
+    NEW(ids);
+    IF ids # NIL THEN
+      ids.h := cIdsNew(first);
+      IF ids.h = NIL THEN FREE(ids); ids := NIL END
+    END;
+    ok := ids # NIL
+  END
+RETURN ok
+END TryIdsInit;
+
 PROCEDURE IdsInit*(VAR ids: Ids; first: INTEGER);
 BEGIN
   NEW(ids);
-  ids.h := cIdsNew(first);
-  ASSERT(ids.h # NIL)
+  IF ids # NIL THEN
+    ids.h := cIdsNew(first);
+    IF ids.h = NIL THEN FREE(ids); ids := NIL END
+  END;
+  ASSERT(ids # NIL)
 END IdsInit;
 
 (* jinn_ids_delete. *)
@@ -509,11 +555,30 @@ END IdsNext;
 (* ---- scratch ---- *)
 
 (* jinn_scratch_new. *)
+(* Requires an empty owner. Refusal leaves it empty; a live owner is unchanged. *)
+PROCEDURE TryScratchInit*(VAR sc: Scratch): BOOLEAN;
+VAR ok: BOOLEAN;
+BEGIN
+  ok := FALSE;
+  IF sc = NIL THEN
+    NEW(sc);
+    IF sc # NIL THEN
+      sc.h := cScratchNew();
+      IF sc.h = NIL THEN FREE(sc); sc := NIL END
+    END;
+    ok := sc # NIL
+  END
+RETURN ok
+END TryScratchInit;
+
 PROCEDURE ScratchInit*(VAR sc: Scratch);
 BEGIN
   NEW(sc);
-  sc.h := cScratchNew();
-  ASSERT(sc.h # NIL)
+  IF sc # NIL THEN
+    sc.h := cScratchNew();
+    IF sc.h = NIL THEN FREE(sc); sc := NIL END
+  END;
+  ASSERT(sc # NIL)
 END ScratchInit;
 
 (* jinn_scratch_delete. *)
@@ -631,12 +696,40 @@ END FMod;
 (* ---- patches ---- *)
 
 (* jinn_flush_new, and the jinn_cx its Cx values use. *)
+(* Requires an empty owner. Refusal leaves it empty; a live owner is unchanged. *)
+PROCEDURE TryFlushInit*(VAR f: Flush): BOOLEAN;
+VAR ok: BOOLEAN;
+BEGIN
+  ok := FALSE;
+  IF f = NIL THEN
+    NEW(f);
+    IF f # NIL THEN
+      f.h := cFlushNew();
+      IF f.h # NIL THEN f.cx := cCxNew() END;
+      IF (f.h = NIL) OR (f.cx = NIL) THEN
+        IF f.cx # NIL THEN cCxDelete(f.cx) END;
+        IF f.h # NIL THEN cFlushDelete(f.h) END;
+        FREE(f); f := NIL
+      END
+    END;
+    ok := f # NIL
+  END
+RETURN ok
+END TryFlushInit;
+
 PROCEDURE FlushInit*(VAR f: Flush);
 BEGIN
   NEW(f);
-  f.h := cFlushNew();
-  f.cx := cCxNew();
-  ASSERT((f.h # NIL) & (f.cx # NIL))
+  IF f # NIL THEN
+    f.h := cFlushNew();
+    IF f.h # NIL THEN f.cx := cCxNew() END;
+    IF (f.h = NIL) OR (f.cx = NIL) THEN
+      IF f.h # NIL THEN cFlushDelete(f.h) END;
+      IF f.cx # NIL THEN cCxDelete(f.cx) END;
+      FREE(f); f := NIL
+    END
+  END;
+  ASSERT(f # NIL)
 END FlushInit;
 
 (* jinn_flush_delete, jinn_cx_delete. *)
@@ -839,9 +932,51 @@ END CxErrorMessage;
 (* ---- lists (Oberon storage; C has no part in them) ---- *)
 
 (* An empty list. *)
+(* Requires an empty owner. Refusal leaves it empty; a live owner is unchanged. *)
+PROCEDURE TryListInit*(VAR l: List): BOOLEAN;
+VAR ok: BOOLEAN;
+BEGIN
+  ok := FALSE;
+  IF l.v = NIL THEN
+    l.v := VecNew();
+    ok := l.v # NIL
+  END
+RETURN ok
+END TryListInit;
+
+(* Reserve additional positions on a live list; refusal preserves items and marks.
+   Spare storage may remain allocated. *)
+PROCEDURE ListReserveStatus*(VAR l: List; additional: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := StatusInvalidArgument;
+  IF l.v # NIL THEN
+    IF (additional >= 0) & (additional <= Chunk * MaxBlocks - l.v.len) THEN
+      IF VecReserve(l.v, l.v.len + additional) THEN
+        status := StatusOk
+      ELSE
+        status := OutOfMemory
+      END
+    END
+  END
+RETURN status
+END ListReserveStatus;
+
+PROCEDURE ListReserve*(VAR l: List; additional: INTEGER): BOOLEAN;
+RETURN ListReserveStatus(l, additional) = StatusOk
+END ListReserve;
+
+(* Exchange distinct list owners without allocation; no aliases may survive. *)
+PROCEDURE ListExchange*(VAR a, b: List);
+VAR v: Vec;
+BEGIN
+  v := a.v; a.v := b.v; b.v := v
+END ListExchange;
+
 PROCEDURE ListInit*(VAR l: List);
 BEGIN
-  l.v := VecNew()
+  l.v := VecNew();
+  ASSERT(l.v # NIL)
 END ListInit;
 
 (* How many items. *)
@@ -923,8 +1058,7 @@ END ListTouch;
 (* Forget the items (free them first). *)
 PROCEDURE ListClear*(VAR l: List);
 BEGIN
-  IF VecSetLen(l.v, 0) THEN
-  END
+  VecSetLen(l.v, 0)
 END ListClear;
 
 (* The storage (free the items first). *)
@@ -936,20 +1070,46 @@ END ListFree;
 (* ---- keyed rows (the diff runs in C) ---- *)
 
 (* jinn_rows_new and jinn_key_feed_new. *)
+(* Requires an empty owner. Refusal leaves it empty; a live owner is unchanged. *)
+PROCEDURE TryRowsInit*(VAR r: Rows; textKeys: BOOLEAN): BOOLEAN;
+VAR ok: BOOLEAN;
+BEGIN
+  ok := FALSE;
+  IF (r.h = NIL) & (r.feed = NIL) & (r.cur = NIL) & (r.next = NIL) THEN
+    r.h := cRowsNew(textKeys);
+    IF r.h # NIL THEN r.feed := cFeedNew() END;
+    IF r.feed # NIL THEN r.cur := VecNew() END;
+    IF r.cur # NIL THEN r.next := VecNew() END;
+    IF r.next = NIL THEN
+      VecFree(r.cur);
+      IF r.feed # NIL THEN cFeedDelete(r.feed); r.feed := NIL END;
+      IF r.h # NIL THEN cRowsDelete(r.h); r.h := NIL END
+    END;
+    ok := r.next # NIL
+  END
+RETURN ok
+END TryRowsInit;
+
 PROCEDURE RowsInit*(VAR r: Rows; textKeys: BOOLEAN);
 BEGIN
   r.h := cRowsNew(textKeys);
-  r.feed := cFeedNew();
-  ASSERT((r.h # NIL) & (r.feed # NIL));
-  r.cur := VecNew();
-  r.next := VecNew()
+  r.feed := NIL; r.cur := NIL; r.next := NIL;
+  IF r.h # NIL THEN r.feed := cFeedNew() END;
+  IF r.feed # NIL THEN r.cur := VecNew() END;
+  IF r.cur # NIL THEN r.next := VecNew() END;
+  IF r.next = NIL THEN
+    IF r.h # NIL THEN cRowsDelete(r.h); r.h := NIL END;
+    IF r.feed # NIL THEN cFeedDelete(r.feed); r.feed := NIL END;
+    VecFree(r.cur)
+  END;
+  ASSERT(r.next # NIL)
 END RowsInit;
 
 (* jinn_rows_delete, jinn_key_feed_delete (remove or drop the rows first). *)
 PROCEDURE RowsFree*(VAR r: Rows);
 BEGIN
-  cRowsDelete(r.h);
-  cFeedDelete(r.feed);
+  IF r.h # NIL THEN cRowsDelete(r.h) END;
+  IF r.feed # NIL THEN cFeedDelete(r.feed) END;
   r.h := NIL;
   r.feed := NIL;
   VecFree(r.cur);
@@ -1025,11 +1185,16 @@ END RowsPushInt;
 (* jinn_rows_reconcile_keys with the pushed keys: RowsOk, RowsDuplicate
    (dup: the repeating position) or RowsOom, nothing changed unless RowsOk. *)
 PROCEDURE RowsCommit*(VAR r: Rows; VAR dup: INTEGER): INTEGER;
-VAR res: INTEGER;
+VAR res, n: INTEGER;
 BEGIN
   dup := 0;
-  res := cRowsReconcileKeys(r.h, r.feed, dup);
-  IF (res = RowsOk) & ~VecSetLen(r.next, cFeedLen(r.feed)) THEN
+  n := cFeedLen(r.feed);
+  IF VecReserve(r.next, n) THEN
+    res := cRowsReconcileKeys(r.h, r.feed, dup);
+    IF res = RowsOk THEN
+      VecSetLen(r.next, n)
+    END
+  ELSE
     res := RowsOom
   END
 RETURN res
@@ -1083,14 +1248,35 @@ BEGIN
   v := r.cur;
   r.cur := r.next;
   r.next := v;
-  IF VecSetLen(r.next, 0) THEN
-  END
+  VecSetLen(r.next, 0)
 END RowsFinish;
 
 (* ---- events ---- *)
 
 (* jinn_event_parse (on a jinn_event_new), then jinn_event_head. When it
    fails the event is deleted here (EventFree is then not needed). *)
+(* Requires an empty event. A live event is unchanged; failures leave it empty. *)
+PROCEDURE TryEventParse*(VAR ev: Event; json: BYTES): INTEGER;
+VAR res: INTEGER;
+BEGIN
+  res := StatusInvalidArgument;
+  IF ev.h = NIL THEN
+    ev.target := 0; ev.revision := 0; ev.kind := 0;
+    ev.h := cEventNew();
+    IF ev.h = NIL THEN
+      res := OutOfMemory
+    ELSE
+      res := cEventParse(ev.h, json);
+      IF res = StatusOk THEN
+        ev.kind := cEventHead(ev.h, ev.target, ev.revision)
+      ELSE
+        cEventDelete(ev.h); ev.h := NIL
+      END
+    END
+  END
+RETURN res
+END TryEventParse;
+
 PROCEDURE EventParse*(VAR ev: Event; json: BYTES): INTEGER;
 VAR res: INTEGER;
 BEGIN
@@ -1110,8 +1296,7 @@ END EventParse;
 (* jinn_event_delete. *)
 PROCEDURE EventFree*(VAR ev: Event);
 BEGIN
-  cEventDelete(ev.h);
-  ev.h := NIL
+  IF ev.h # NIL THEN cEventDelete(ev.h); ev.h := NIL END
 END EventFree;
 
 (* jinn_<type>_of: TRUE iff `ev` is of that type, `out` filled (text copied
@@ -1247,6 +1432,45 @@ BEGIN
   out.source := Str(c.source)
 RETURN ok
 END TextOf;
+
+(* Interface 2: jinn_selection_of. The values stay in the event (borrowed
+   by `out`): read them with SelectionValue before the event is freed. *)
+PROCEDURE SelectionOf*(ev: Event; VAR out: Selection): BOOLEAN;
+VAR ok: BOOLEAN;
+BEGIN
+  out.c.target := 0;
+  out.c.revision := 0;
+  out.c.values.items := NIL;
+  out.c.values.len := 0;
+  ok := cSelectionOf(ev.h, out.c);
+  out.target := out.c.target;
+  out.revision := out.c.revision;
+  out.count := out.c.values.len
+RETURN ok
+END SelectionOf;
+
+(* Interface 2: value i (0 <= i < count) of a selection, copied into
+   `value`. A C.Pointer cannot be read here, so the item's slot
+   (jinn_list_at) is copied by jinn_copy_str, that copy into STRING
+   (jinn_rt_text), and the copy freed (jinn_str_free). FALSE, with `value`
+   "", when i is out of range or the copy could not be allocated. *)
+PROCEDURE SelectionValue*(e: Selection; i: INTEGER; VAR value: STRING): BOOLEAN;
+VAR c: CSelection; slot: C.Pointer; s: CStr; ok: BOOLEAN;
+BEGIN
+  value := "";
+  c := e.c;
+  slot := NIL;
+  IF (i >= 0) & (i < c.values.len) THEN
+    slot := cListAt(c.values, i)
+  END;
+  s.s := NIL;
+  ok := (slot # NIL) & cCopyStr(s, slot);
+  IF ok THEN
+    value := Str(s.s);
+    cStrFree(s.s)
+  END
+RETURN ok
+END SelectionValue;
 
 (* jinn_input_checked. *)
 PROCEDURE InputChecked*(e: Input): BOOLEAN;

@@ -1,0 +1,163 @@
+CONST AllFields * = { 0 . . 63 } ;
+CONST DuplicateKey * = 100 ;
+CONST IdsExhausted * = 102 ;
+CONST Interface1 * = TRUE ;
+CONST Interface2 * = TRUE ;
+CONST KeyPhaseDown * = 0 ;
+CONST KeyPhaseUp * = 1 ;
+CONST OutOfMemory * = 101 ;
+CONST PointerPhaseCancel * = 3 ;
+CONST PointerPhaseDown * = 0 ;
+CONST PointerPhaseMove * = 1 ;
+CONST PointerPhaseUp * = 2 ;
+CONST RowsDuplicate * = 1 ;
+CONST RowsInvalid * = 3 ;
+CONST RowsOk * = 0 ;
+CONST RowsOom * = 2 ;
+CONST SlotKept * = 1 ;
+CONST SlotMoved * = 2 ;
+CONST SlotNew * = 0 ;
+CONST StatusInvalidArgument * = 1 ;
+CONST StatusOk * = 0 ;
+PROCEDURE ActivateOf * ( ev : Event ; VAR out : Activate ) : BOOLEAN
+PROCEDURE Add * ( a , b : INTEGER ) : INTEGER
+PROCEDURE AdoptionsValid * ( a : Adoptions ) : BOOLEAN
+PROCEDURE BlurOf * ( ev : Event ; VAR out : Blur ) : BOOLEAN
+PROCEDURE ClassPush * ( sc : Scratch ; classList , more : STRING ) : STRING
+PROCEDURE ClassToggle * ( sc : Scratch ; classList , name : STRING ; on : BOOLEAN ) : STRING
+PROCEDURE CloseOf * ( ev : Event ; VAR out : Close ) : BOOLEAN
+PROCEDURE CxAdopt * ( VAR cx : Cx ; a : Adoptions )
+PROCEDURE CxAdoptionTracking * ( cx : Cx ) : BOOLEAN
+PROCEDURE CxAppend * ( VAR cx : Cx ; parent , id : INTEGER )
+PROCEDURE CxAttr * ( VAR cx : Cx ; id : INTEGER ; name , value : STRING )
+PROCEDURE CxChoiceAcknowledged * ( cx : Cx ; id : INTEGER ; name : STRING ) : BOOLEAN
+PROCEDURE CxChoiceChecked * ( VAR cx : Cx ; id : INTEGER ; checked : BOOLEAN ) : BOOLEAN
+PROCEDURE CxChoiceTracking * ( cx : Cx ) : BOOLEAN
+PROCEDURE CxElement * ( VAR cx : Cx ; tag : STRING ) : INTEGER
+PROCEDURE CxElementNs * ( VAR cx : Cx ; tag , ns : STRING ) : INTEGER
+PROCEDURE CxErrorMessage * ( cx : Cx ) : STRING
+PROCEDURE CxFailDuplicate * ( VAR cx : Cx ; list , key : STRING )
+PROCEDURE CxFailDuplicateInt * ( VAR cx : Cx ; list : STRING ; key : INTEGER )
+PROCEDURE CxFailed * ( cx : Cx ) : BOOLEAN
+PROCEDURE CxFlag * ( VAR cx : Cx ; id : INTEGER ; name : STRING ; on , was : BOOLEAN )
+PROCEDURE CxFlagWrite * ( VAR cx : Cx ; id : INTEGER ; name : STRING ; on , was : BOOLEAN )
+PROCEDURE CxIds * ( cx : Cx ) : Ids
+PROCEDURE CxInit * ( VAR cx : Cx ; ids : Ids ; f : Flush ; sc : Scratch ; user : User )
+PROCEDURE CxInsert * ( VAR cx : Cx ; parent , id , before : INTEGER )
+PROCEDURE CxOom * ( VAR cx : Cx )
+PROCEDURE CxRemove * ( VAR cx : Cx ; id : INTEGER )
+PROCEDURE CxRemoveAttr * ( VAR cx : Cx ; id : INTEGER ; name : STRING )
+PROCEDURE CxScratch * ( cx : Cx ) : Scratch
+PROCEDURE CxSetText * ( VAR cx : Cx ; id : INTEGER ; text : STRING )
+PROCEDURE CxStatus * ( cx : Cx ) : INTEGER
+PROCEDURE CxText * ( VAR cx : Cx ; text : STRING ) : INTEGER
+PROCEDURE CxUser * ( cx : Cx ) : User
+PROCEDURE CxWriteTextReplacements * ( VAR cx : Cx )
+PROCEDURE Div * ( a , b : INTEGER ) : INTEGER
+PROCEDURE EventFree * ( VAR ev : Event )
+PROCEDURE EventParse * ( VAR ev : Event ; json : BYTES ) : INTEGER
+PROCEDURE FMod * ( a , b : REAL ) : REAL
+PROCEDURE FlushBegin * ( f : Flush )
+PROCEDURE FlushCommitWithBarrier * ( f : Flush ; doc : Document ; VAR revision : INTEGER ; forceRevision : BOOLEAN ) : INTEGER
+PROCEDURE FlushFree * ( VAR f : Flush )
+PROCEDURE FlushInit * ( VAR f : Flush )
+PROCEDURE FlushLastPatch * ( f : Flush ; VAR json : BYTES ) : BOOLEAN
+PROCEDURE FocusOf * ( ev : Event ; VAR out : Focus ) : BOOLEAN
+PROCEDURE IdsAfter * ( ids : Ids ; doc : Document ) : INTEGER
+PROCEDURE IdsFree * ( VAR ids : Ids )
+PROCEDURE IdsInit * ( VAR ids : Ids ; first : INTEGER )
+PROCEDURE IdsNext * ( ids : Ids ) : INTEGER
+PROCEDURE InputChecked * ( e : Input ) : BOOLEAN
+PROCEDURE InputOf * ( ev : Event ; VAR out : Input ) : BOOLEAN
+PROCEDURE InvalidArgument * ( message : STRING ) : INTEGER
+PROCEDURE KeyOf * ( ev : Event ; VAR out : Key ) : BOOLEAN
+PROCEDURE KeyPhaseName * ( phase : INTEGER ) : STRING
+PROCEDURE ListAt * ( l : List ; i : INTEGER ) : Item
+PROCEDURE ListClean * ( VAR l : List )
+PROCEDURE ListClear * ( VAR l : List )
+PROCEDURE ListFree * ( VAR l : List )
+PROCEDURE ListInit * ( VAR l : List )
+PROCEDURE ListInsert * ( VAR l : List ; i : INTEGER ; it : Item ) : BOOLEAN
+PROCEDURE ListLen * ( l : List ) : INTEGER
+PROCEDURE ListMark * ( l : List ; i : INTEGER ) : SET
+PROCEDURE ListRemove * ( VAR l : List ; i : INTEGER ; VAR out : Item ) : BOOLEAN
+PROCEDURE ListSwap * ( VAR l : List ; i , j : INTEGER ) : BOOLEAN
+PROCEDURE ListTouch * ( VAR l : List ; i : INTEGER ; mask : SET ) : Item
+PROCEDURE Mul * ( a , b : INTEGER ) : INTEGER
+PROCEDURE Neg * ( a : INTEGER ) : INTEGER
+PROCEDURE OrDefault * ( sc : Scratch ; s , fallback : STRING ) : STRING
+PROCEDURE Plural * ( sc : Scratch ; n : INTEGER ; one , many : STRING ) : STRING
+PROCEDURE PointerGeometrySerial * ( sc : Scratch ; e : Pointer ) : STRING
+PROCEDURE PointerOf * ( ev : Event ; VAR out : Pointer ) : BOOLEAN
+PROCEDURE PointerPhaseName * ( phase : INTEGER ) : STRING
+PROCEDURE RangeActionOf * ( ev : Event ; VAR out : RangeAction ) : BOOLEAN
+PROCEDURE Rem * ( a , b : INTEGER ) : INTEGER
+PROCEDURE RowsBegin * ( VAR r : Rows )
+PROCEDURE RowsCommit * ( VAR r : Rows ; VAR dup : INTEGER ) : INTEGER
+PROCEDURE RowsFindInt * ( r : Rows ; key : INTEGER ) : Row
+PROCEDURE RowsFindText * ( r : Rows ; key : STRING ) : Row
+PROCEDURE RowsFinish * ( VAR r : Rows )
+PROCEDURE RowsFree * ( VAR r : Rows )
+PROCEDURE RowsInit * ( VAR r : Rows ; textKeys : BOOLEAN )
+PROCEDURE RowsItemMask * ( r : Rows ; j : INTEGER ; mask : SET ) : SET
+PROCEDURE RowsKey * ( r : Rows ; i : INTEGER ; VAR k : RowKey )
+PROCEDURE RowsLen * ( r : Rows ) : INTEGER
+PROCEDURE RowsPopRemoved * ( VAR r : Rows ; VAR row : Row ) : BOOLEAN
+PROCEDURE RowsPushInt * ( VAR r : Rows ; key : INTEGER ) : INTEGER
+PROCEDURE RowsPushText * ( VAR r : Rows ; key : STRING ) : INTEGER
+PROCEDURE RowsPut * ( VAR r : Rows ; j : INTEGER ; row : Row )
+PROCEDURE RowsRow * ( r : Rows ; i : INTEGER ) : Row
+PROCEDURE RowsTake * ( VAR r : Rows ; j : INTEGER ; VAR row : Row ) : INTEGER
+PROCEDURE SBool * ( v : BOOLEAN ) : STRING
+PROCEDURE SFixed * ( sc : Scratch ; v : REAL ; digits : INTEGER ) : STRING
+PROCEDURE SFloat * ( sc : Scratch ; v : REAL ) : STRING
+PROCEDURE SInt * ( sc : Scratch ; v : INTEGER ) : STRING
+PROCEDURE SLower * ( sc : Scratch ; s : STRING ) : STRING
+PROCEDURE SUint * ( sc : Scratch ; v : INTEGER ) : STRING
+PROCEDURE SUpper * ( sc : Scratch ; s : STRING ) : STRING
+PROCEDURE ScratchFree * ( VAR sc : Scratch )
+PROCEDURE ScratchInit * ( VAR sc : Scratch )
+PROCEDURE ScratchMark * ( sc : Scratch ; VAR m : Mark )
+PROCEDURE ScratchRelease * ( sc : Scratch ; m : Mark )
+PROCEDURE ScrollOf * ( ev : Event ; VAR out : Scroll ) : BOOLEAN
+PROCEDURE SelectionOf * ( ev : Event ; VAR out : Selection ) : BOOLEAN
+PROCEDURE SelectionValue * ( e : Selection ; i : INTEGER ; VAR value : STRING ) : BOOLEAN
+PROCEDURE Sub * ( a , b : INTEGER ) : INTEGER
+PROCEDURE SubmitOf * ( ev : Event ; VAR out : Submit ) : BOOLEAN
+PROCEDURE SubmitValue * ( e : Submit ; name : STRING ; VAR value : STRING ) : BOOLEAN
+PROCEDURE TextOf * ( ev : Event ; VAR out : Text ) : BOOLEAN
+PROCEDURE ToggleOf * ( ev : Event ; VAR out : Toggle ) : BOOLEAN
+TYPE Activate * = RECORD target * , revision * : INTEGER END ;
+TYPE Adoptions * = RECORD forceRevision * : BOOLEAN END ;
+TYPE Blur * = RECORD target * , revision * : INTEGER END ;
+TYPE Close * = RECORD target * , revision * : INTEGER END ;
+TYPE Cx * = RECORD END ;
+TYPE Document * = C . Pointer ;
+TYPE Event * = RECORD target * , revision * : INTEGER END ;
+TYPE Flush * = POINTER TO FlushDesc ;
+TYPE FlushDesc * = RECORD END ;
+TYPE Focus * = RECORD target * , revision * : INTEGER END ;
+TYPE Ids * = POINTER TO IdsDesc ;
+TYPE IdsDesc * = RECORD END ;
+TYPE Input * = RECORD target * , revision * : INTEGER ; value * : STRING END ;
+TYPE Item * = POINTER TO ItemDesc ;
+TYPE ItemDesc * = RECORD END ;
+TYPE Key * = RECORD target * , revision * : INTEGER ; key * : STRING ; phase * : INTEGER ; modifiers * : Modifiers ; repeat * , composing * , hasTime * : BOOLEAN ; timeMs * : REAL END ;
+TYPE List * = RECORD END ;
+TYPE Mark * = RECORD END ;
+TYPE Modifiers * = RECORD shift * , ctrl * , alt * , meta * : BOOLEAN END ;
+TYPE Pointer * = RECORD hasGeometrySerial * : BOOLEAN ; geometrySerial * : INTEGER ; target * , revision * : INTEGER ; x * , y * : REAL ; button * , phase * : INTEGER ; modifiers * : Modifiers ; hasTime * : BOOLEAN ; timeMs * : REAL END ;
+TYPE RangeAction * = RECORD target * , revision * : INTEGER ; action * : STRING END ;
+TYPE Row * = POINTER TO RowDesc ;
+TYPE RowDesc * = RECORD ( ItemDesc ) END ;
+TYPE RowKey * = RECORD s * : STRING ; i * : INTEGER END ;
+TYPE Rows * = RECORD END ;
+TYPE Scratch * = POINTER TO ScratchDesc ;
+TYPE ScratchDesc * = RECORD END ;
+TYPE Scroll * = RECORD target * , revision * : INTEGER ; x * , y * : REAL END ;
+TYPE Selection * = RECORD target * , revision * , count * : INTEGER END ;
+TYPE Submit * = RECORD target * , revision * , count * : INTEGER END ;
+TYPE Text * = RECORD target * , revision * : INTEGER ; text * , source * : STRING END ;
+TYPE Toggle * = RECORD target * , revision * : INTEGER ; open * : BOOLEAN END ;
+TYPE User * = POINTER TO UserDesc ;
+TYPE UserDesc * = RECORD END ;

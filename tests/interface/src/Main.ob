@@ -1,6 +1,8 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
 MODULE Main;
 IMPORT Rt := Jinn.Rt;
-CONST interface = Rt.Interface1;
+CONST interface1 = Rt.Interface1; interface2 = Rt.Interface2; interface3 = Rt.Interface3;
 PROCEDURE main(): INTEGER;
-BEGIN ASSERT(interface) RETURN 0 END main;
+BEGIN ASSERT(interface1 & interface2 & interface3) RETURN 0 END main;
 END Main.
